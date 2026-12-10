@@ -19,6 +19,7 @@ class StreamUrlDiskCache private constructor(context: Context) {
         private const val KEY_PREFIX_SOURCE = "src_"
         private const val KEY_PREFIX_CACHED_AT = "cat_"
         private const val DEFAULT_TTL_MS = 4 * 60 * 60 * 1000L // 4 Hours
+        private const val MAX_DISK_ENTRIES = 64
 
         @Volatile
         private var instance: StreamUrlDiskCache? = null
@@ -74,7 +75,10 @@ class StreamUrlDiskCache private constructor(context: Context) {
     fun get(videoId: String): String? {
         val cleanId = videoId.removePrefix("yt_").trim()
         val entry = memoryCache[cleanId] ?: loadFromDisk(cleanId) ?: return null
-        if (entry.isExpired) {
+        if (entry.isExpired ||
+            com.example.service.integrations.YouTubeService.isStreamUrlExpired(entry.url) ||
+            com.example.service.integrations.YouTubeService.isAudioPreviewUrl(entry.url)
+        ) {
             evict(cleanId)
             return null
         }
@@ -82,14 +86,27 @@ class StreamUrlDiskCache private constructor(context: Context) {
     }
 
     /**
-     * Stores resolved stream URL for [videoId] with expiration.
+     * Stores resolved stream URL for [videoId] with expiration and bounded LRU eviction.
      */
     fun put(videoId: String, url: String, source: String = "yt-dlp") {
-        if (url.isBlank()) return
+        if (url.isBlank() ||
+            !url.startsWith("http", ignoreCase = true) ||
+            com.example.service.integrations.YouTubeService.isStreamUrlExpired(url) ||
+            com.example.service.integrations.YouTubeService.isAudioPreviewUrl(url)
+        ) {
+            return
+        }
         val cleanId = videoId.removePrefix("yt_").trim()
         val expiryMs = parseExpiryFromUrl(url)
         val now = System.currentTimeMillis()
         val entry = CachedStreamEntry(url, expiryMs, source, now)
+
+        // Evict expired entries and enforce bounded capacity
+        memoryCache.entries.removeIf { it.value.isExpired }
+        if (memoryCache.size >= MAX_DISK_ENTRIES && !memoryCache.containsKey(cleanId)) {
+            val oldestId = memoryCache.entries.minByOrNull { it.value.cachedAt }?.key
+            if (oldestId != null) evict(oldestId)
+        }
         memoryCache[cleanId] = entry
 
         try {

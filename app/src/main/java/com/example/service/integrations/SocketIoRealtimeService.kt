@@ -47,6 +47,15 @@ class SocketIoRealtimeService(
     private val isCreating = AtomicBoolean(false)
     private var isLocalHost: Boolean = false
     private val eventSequenceCounter = AtomicLong(1L)
+    private val intentionalLeave = AtomicBoolean(false)
+    private val isReleased = AtomicBoolean(false)
+    private val sessionGeneration = AtomicLong(1L)
+    private val rejoinInFlight = AtomicBoolean(false)
+    private val lastHeartbeatAckAtMs = AtomicLong(0L)
+    private val lastHeartbeatSentAtMs = AtomicLong(0L)
+    private var consecutiveNotFoundErrors = 0
+    @Volatile
+    private var lastRejoinAttemptMs: Long = 0L
 
     // Internal coroutine scope for background tasks (heartbeat, etc.)
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -102,40 +111,123 @@ class SocketIoRealtimeService(
         }
     }
 
-    /** Start emitting room:heartbeat every 15s to keep presence alive on the server. */
+    /**
+     * Maintains heartbeat every 15s while connected and manages bounded exponential-backoff
+     * reconnection while disconnected so brief drops, lock-screen sleeps, or network switches
+     * never silently drop room membership.
+     */
     private fun startHeartbeat(roomCode: String) {
         heartbeatJob?.cancel()
+        val generation = sessionGeneration.get()
         heartbeatJob = serviceScope.launch {
-            while (true) {
-                delay(15_000L)
+            var reconnectAttempt = 0
+            while (!isReleased.get() && !intentionalLeave.get() && sessionGeneration.get() == generation) {
                 try {
-                    if (socket?.connected() != true) break
                     val currentRoom = _activeRoom.value
                     if (currentRoom == null || currentRoom.code.isBlank()) break
-                    val hbData = org.json.JSONObject().apply {
-                        put("roomId", currentRoom.code)
-                        put("code", currentRoom.code)
-                        put("userId", localUserId)
+                    val activeSocket = socket
+                    if (activeSocket?.connected() == true) {
+                        reconnectAttempt = 0
+                        val now = System.currentTimeMillis()
+                        val sentMs = lastHeartbeatSentAtMs.get()
+                        val ackMs = lastHeartbeatAckAtMs.get()
+                        // If a heartbeat was previously sent and went >45s without any ACK while still
+                        // thinking the socket is connected (silent Wi-Fi/cellular half-open TCP), cycle cleanly.
+                        if (sentMs > 0L && ackMs in 1L until (now - 45_000L) && (now - sentMs) > 20_000L) {
+                            Log.w("SocketIoService", "[TOGETHER_DIAG] heartbeat_timeout_refresh code=${currentRoom.code}")
+                            lastHeartbeatAckAtMs.set(now)
+                            try {
+                                activeSocket.disconnect()
+                                activeSocket.connect()
+                            } catch (t: Throwable) {
+                                Log.w("SocketIoService", "[TOGETHER_DIAG] socket_refresh_error: ${t.message}")
+                            }
+                        } else {
+                            val hbData = JSONObject().apply {
+                                put("roomId", currentRoom.code)
+                                put("code", currentRoom.code)
+                                put("userId", localUserId)
+                            }
+                            lastHeartbeatSentAtMs.set(now)
+                            activeSocket.emit("room:heartbeat", hbData)
+                            Log.d("SocketIoService", "[TOGETHER_DIAG] heartbeat_sent code=${currentRoom.code} userId=$localUserId")
+                        }
+                        delay(15_000L)
+                    } else {
+                        val backoffMs = (2_000L shl reconnectAttempt.coerceAtMost(3)).coerceAtMost(15_000L)
+                        reconnectAttempt++
+                        Log.i("SocketIoService", "[TOGETHER_DIAG] reconnect_attempt=$reconnectAttempt code=${currentRoom.code} backoffMs=$backoffMs")
+                        triggerReconnectIfNeeded("heartbeat_watchdog")
+                        delay(backoffMs)
                     }
-                    socket?.emit("room:heartbeat", hbData)
-                    Log.d("SocketIoService", "[HEARTBEAT] Sent heartbeat for room ${currentRoom.code}")
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (e: Throwable) {
-                    Log.w("SocketIoService", "Heartbeat emit failed", e)
+                    Log.w("SocketIoService", "[TOGETHER_DIAG] heartbeat_loop_error: ${e.message}", e)
+                    delay(5_000L)
                 }
             }
         }
     }
 
-    /** Cancel the heartbeat loop (on leave or cleanup). */
+    /** Cancel the heartbeat loop (on intentional leave, room ended, or cleanup). */
     private fun stopHeartbeat() {
         heartbeatJob?.cancel()
         heartbeatJob = null
     }
 
+    private fun triggerReconnectIfNeeded(triggerSource: String) {
+        if (isReleased.get() || intentionalLeave.get()) return
+        val currentRoom = _activeRoom.value ?: return
+        val s = socket ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastRejoinAttemptMs < 1_000L) return
+        lastRejoinAttemptMs = now
+        if (!s.connected()) {
+            Log.i("SocketIoService", "[TOGETHER_DIAG] trigger_socket_connect source=$triggerSource code=${currentRoom.code}")
+            try {
+                s.connect()
+            } catch (t: Throwable) {
+                Log.w("SocketIoService", "[TOGETHER_DIAG] trigger_socket_connect_failed: ${t.message}")
+            }
+        } else {
+            attemptRejoinRoom(s, currentRoom, triggerSource)
+        }
+    }
+
+    fun onNetworkConnectivityChanged(isConnected: Boolean) {
+        if (!isConnected || isReleased.get() || intentionalLeave.get()) return
+        val currentRoom = _activeRoom.value ?: return
+        Log.i("SocketIoService", "[TOGETHER_DIAG] network_available code=${currentRoom.code} connected=${socket?.connected() == true}")
+        val s = socket ?: return
+        if (!s.connected()) {
+            triggerReconnectIfNeeded("network_callback")
+        } else {
+            // Send an immediate heartbeat probe on the restored network; ACK confirms live socket or cycles quickly
+            try {
+                val hbData = JSONObject().apply {
+                    put("roomId", currentRoom.code)
+                    put("code", currentRoom.code)
+                    put("userId", localUserId)
+                }
+                lastHeartbeatSentAtMs.set(System.currentTimeMillis())
+                s.emit("room:heartbeat", hbData)
+            } catch (_: Throwable) {}
+        }
+    }
+
     init {
         if (socket == null) {
             try {
-                socket = IO.socket(serverUrl)
+                val options = IO.Options().apply {
+                    reconnection = true
+                    reconnectionAttempts = Int.MAX_VALUE
+                    reconnectionDelay = 1_000L
+                    reconnectionDelayMax = 15_000L
+                    randomizationFactor = 0.25
+                    timeout = 20_000L
+                }
+                socket = IO.socket(serverUrl, options)
             } catch (e: URISyntaxException) {
                 Log.e("SocketIoService", "Invalid socket URL: $serverUrl", e)
             }
@@ -148,84 +240,161 @@ class SocketIoRealtimeService(
         }
     }
 
-    private fun setupSocketListeners() {
-        socket?.on(Socket.EVENT_CONNECT) {
-            Log.d("SocketIoService", "[DIAG_SYNC] Connected/reconnected to server (userId=$localUserId)")
-            val current = _activeRoom.value
-            if (current != null && current.code.isNotBlank()) {
-                val participantName = participantNames[localUserId]
-                    ?: if (isLocalHost) "Host" else "Listener"
-                Log.d("SocketIoService", "[DIAG_SYNC] Auto-rejoining room ${current.code} on reconnect (isHost=$isLocalHost)")
-                val joinData = JSONObject().apply {
-                    put("roomId", current.code)
-                    put("code", current.code)
-                    put("userId", localUserId)
-                    put("participantName", participantName)
-                    put("userName", participantName)
-                    put("isHost", isLocalHost)
-                }
-                try {
-                    // Emit only once — server handles both aliases
-                    socket?.emit("room:join", joinData)
-                    _activeRoom.update { currentRoom ->
-                        if (currentRoom != null) {
-                            val updatedParticipants = currentRoom.participants.map { p ->
-                                if (p.id == localUserId) p.copy(status = com.example.model.MemberStatus.ONLINE) else p
+    private fun detachSocketListeners(target: Socket?) {
+        if (target == null) return
+        val events = listOf(
+            Socket.EVENT_CONNECT,
+            Socket.EVENT_DISCONNECT,
+            Socket.EVENT_CONNECT_ERROR,
+            "room:state",
+            "room_state",
+            "playback:update",
+            "playback_update",
+            "playback:sync",
+            "sync_playback",
+            "playback_state",
+            "player:state",
+            "player_state",
+            "player:play",
+            "player:pause",
+            "player:seek",
+            "playback:play",
+            "playback:pause",
+            "playback:seek",
+            "track:change",
+            "track_change",
+            "playback:track_change",
+            "room:error",
+            "error",
+            "room:ended",
+            "room:expired",
+            "room:member-joined",
+            "room:member-left",
+            "queue:update",
+            "chat:error",
+            "chat:message",
+            "reaction:event",
+            "room:member-status",
+            "room_event",
+            "room:kicked",
+            "chat:deleted",
+            "song_request:update",
+            "room:lock_changed",
+            "room:chat_mute_changed",
+            "playback:modes",
+            "room:heartbeat:ack"
+        )
+        events.forEach { target.off(it) }
+    }
+
+    private fun attemptRejoinRoom(activeSocket: Socket, current: Room, source: String) {
+        if (isReleased.get() || intentionalLeave.get() || current.code.isBlank()) return
+        if (!rejoinInFlight.compareAndSet(false, true)) return
+        val genSnapshot = sessionGeneration.get()
+        val participantName = participantNames[localUserId]
+            ?: if (isLocalHost) "Host" else "Listener"
+        Log.i("SocketIoService", "[TOGETHER_DIAG] rejoin_attempt source=$source code=${current.code} userId=$localUserId isHost=$isLocalHost")
+        val rejoinData = JSONObject().apply {
+            put("roomId", current.code)
+            put("code", current.code)
+            put("userId", localUserId)
+            put("participantName", participantName)
+            put("userName", participantName)
+            put("isHost", isLocalHost)
+        }
+        try {
+            activeSocket.emit("room:rejoin", rejoinData, io.socket.client.Ack { args ->
+                rejoinInFlight.set(false)
+                if (isReleased.get() || intentionalLeave.get() || sessionGeneration.get() != genSnapshot) return@Ack
+                val res = if (args.isNotEmpty()) args[0] as? JSONObject else null
+                if (res != null) {
+                    val ok = res.optBoolean("success", false)
+                    if (ok) {
+                        consecutiveNotFoundErrors = 0
+                        lastHeartbeatAckAtMs.set(System.currentTimeMillis())
+                        val roomJson = res.optJSONObject("room")
+                        if (roomJson != null) {
+                            _activeRoom.value = parseRoom(roomJson)
+                        }
+                        Log.i("SocketIoService", "[TOGETHER_DIAG] membership_restored code=${current.code} userId=$localUserId")
+                    } else {
+                        val errMsg = res.optString("error")
+                        Log.w("SocketIoService", "[TOGETHER_DIAG] rejoin_rejected code=${current.code} reason=$errMsg")
+                        if (errMsg.contains("not found", ignoreCase = true) || errMsg.contains("ended", ignoreCase = true)) {
+                            consecutiveNotFoundErrors++
+                            if (consecutiveNotFoundErrors >= 2) {
+                                Log.w("SocketIoService", "[TOGETHER_DIAG] session_expired code=${current.code} reason=$errMsg")
+                                stopHeartbeat()
+                                isLocalHost = false
+                                _activeRoom.value = null
                             }
-                            currentRoom.copy(participants = updatedParticipants)
-                        } else null
+                        }
                     }
+                }
+            })
+        } catch (t: Throwable) {
+            rejoinInFlight.set(false)
+            Log.e("SocketIoService", "[TOGETHER_DIAG] rejoin_emit_failed: ${t.message}", t)
+        }
+        serviceScope.launch {
+            delay(5_000L)
+            rejoinInFlight.set(false)
+        }
+    }
+
+    private fun setupSocketListeners() {
+        val targetSocket = socket ?: return
+        detachSocketListeners(targetSocket)
+
+        targetSocket.on(Socket.EVENT_CONNECT) {
+            if (isReleased.get() || targetSocket !== socket) return@on
+            lastHeartbeatAckAtMs.set(System.currentTimeMillis())
+            Log.d("SocketIoService", "[TOGETHER_DIAG] socket_connected userId=$localUserId")
+            val current = _activeRoom.value
+            if (current != null && current.code.isNotBlank() && !intentionalLeave.get()) {
+                _activeRoom.update { currentRoom ->
+                    if (currentRoom != null) {
+                        val updatedParticipants = currentRoom.participants.map { p ->
+                            if (p.id == localUserId) p.copy(status = com.example.model.MemberStatus.ONLINE) else p
+                        }
+                        currentRoom.copy(participants = updatedParticipants)
+                    } else null
+                }
+                attemptRejoinRoom(targetSocket, current, "socket_connect")
+                try {
                     val statusData = JSONObject().apply {
                         put("roomId", current.code)
                         put("code", current.code)
                         put("userId", localUserId)
                         put("status", "ONLINE")
                     }
-                    socket?.emit("player:status", statusData)
-                    startHeartbeat(current.code)
+                    targetSocket.emit("player:status", statusData)
+                } catch (_: Throwable) {}
+                startHeartbeat(current.code)
+            }
+        }
 
-                    if (isLocalHost && current.currentTrackId != null) {
-                        val track = current.currentTrack
-                        val ts = System.currentTimeMillis()
-                        val seq = eventSequenceCounter.getAndIncrement()
-                        val syncData = JSONObject().apply {
-                            put("roomId", current.code)
-                            put("code", current.code)
-                            put("hostId", localUserId)
-                            put("userId", localUserId)
-                            put("trackId", current.currentTrackId)
-                            put("position", current.playbackPositionMs)
-                            put("isPlaying", current.isPlaying)
-                            put("action", "sync")
-                            put("timestamp", ts)
-                            put("seq", seq)
-                            if (track != null) {
-                                put("title", track.title)
-                                put("artist", track.artist)
-                                put("artwork", track.artwork)
-                                put("durationSeconds", track.durationSeconds)
-                                put("track", JSONObject().apply {
-                                    put("id", track.id)
-                                    put("title", track.title)
-                                    put("artist", track.artist)
-                                    put("artwork", track.artwork)
-                                    put("durationSeconds", track.durationSeconds)
-                                })
-                            }
-                        }
-                        if (current.isPlaying) {
-                            socket?.emit("player:play", syncData)
-                        } else {
-                            socket?.emit("player:pause", syncData)
-                        }
-                    }
-                } catch (e: Throwable) {
-                    Log.e("SocketIoService", "Error auto-rejoining on connect", e)
+        targetSocket.on("room:heartbeat:ack") { args ->
+            if (isReleased.get() || targetSocket !== socket) return@on
+            val data = if (args.isNotEmpty()) args[0] as? JSONObject else null
+            val ok = data?.optBoolean("ok", true) ?: true
+            val expired = data?.optBoolean("expired", false) ?: false
+            lastHeartbeatAckAtMs.set(System.currentTimeMillis())
+            Log.d("SocketIoService", "[TOGETHER_DIAG] heartbeat_received ok=$ok expired=$expired")
+            if (expired && !intentionalLeave.get()) {
+                val cur = _activeRoom.value
+                if (cur != null) {
+                    attemptRejoinRoom(targetSocket, cur, "heartbeat_expired_ack")
                 }
             }
         }
 
         val stateListener = io.socket.emitter.Emitter.Listener { args ->
+            if (isReleased.get() || targetSocket !== socket) return@Listener
+            if (intentionalLeave.get() && pendingJoinDeferred == null && pendingCreateDeferred == null) {
+                Log.d("SocketIoService", "[TOGETHER_DIAG] Ignoring late room:state after intentional leave")
+                return@Listener
+            }
             try {
                 if (args.isNotEmpty() && args[0] is JSONObject) {
                     val data = args[0] as JSONObject
@@ -236,6 +405,7 @@ class SocketIoRealtimeService(
                     if (pendingJoin?.isActive == true) {
                         val expectedCode = pendingJoinCode
                         if (expectedCode == null || parsed.code.equals(expectedCode, ignoreCase = true)) {
+                            Log.i("SocketIoService", "[TOGETHER_DIAG] join_accepted code=${parsed.code} userId=$localUserId")
                             pendingJoin.complete(Result.success(parsed))
                         }
                     }
@@ -244,6 +414,7 @@ class SocketIoRealtimeService(
                     if (pendingCreate?.isActive == true) {
                         val expectedCode = pendingCreateCode
                         if (expectedCode == null || parsed.code.equals(expectedCode, ignoreCase = true)) {
+                            Log.i("SocketIoService", "[TOGETHER_DIAG] room_created code=${parsed.code} hostId=$localUserId")
                             pendingCreate.complete(Result.success(parsed))
                         }
                     }
@@ -379,13 +550,18 @@ class SocketIoRealtimeService(
                     createPending.complete(Result.failure(IllegalArgumentException(formattedMsg)))
                 }
 
-                // If no join/create is pending and room was previously active, a "not found" error means
-                // the server's 30s grace period expired or the room was deleted. Clear room state cleanly.
-                if (joinPending == null && createPending == null && _activeRoom.value != null) {
-                    if (rawMsg.contains("not found", ignoreCase = true)) {
-                        Log.w("SocketIoService", "[TOGETHER_DIAG] Room no longer exists on server after disconnect. Exiting room.")
-                        stopHeartbeat()
-                        _activeRoom.value = null
+                // Only clear an active room if intentionally leaving or if multiple confirmed
+                // non-transient rejections occurred (never eject on a single transient error during reconnect).
+                if (joinPending == null && createPending == null && _activeRoom.value != null && !intentionalLeave.get()) {
+                    if (rawMsg.contains("not found", ignoreCase = true) || rawMsg.contains("expired", ignoreCase = true)) {
+                        consecutiveNotFoundErrors++
+                        Log.w("SocketIoService", "[TOGETHER_DIAG] room_error_not_found count=$consecutiveNotFoundErrors msg=$rawMsg")
+                        if (rawMsg.contains("expired", ignoreCase = true) || consecutiveNotFoundErrors >= 2) {
+                            Log.w("SocketIoService", "[TOGETHER_DIAG] session_expired reason=$rawMsg")
+                            stopHeartbeat()
+                            isLocalHost = false
+                            _activeRoom.value = null
+                        }
                     }
                 }
             } catch (e: Throwable) {
@@ -396,10 +572,23 @@ class SocketIoRealtimeService(
         socket?.on("room:error", errorListener)
         socket?.on("error", errorListener)
 
+        socket?.on("room:expired") { args ->
+            if (isReleased.get()) return@on
+            val data = if (args.isNotEmpty()) args[0] as? JSONObject else null
+            val reason = data?.optString("reason") ?: "Session expired"
+            Log.w("SocketIoService", "[TOGETHER_DIAG] session_expired reason=$reason")
+            stopHeartbeat()
+            isLocalHost = false
+            _activeRoom.value = null
+        }
+
         socket?.on(Socket.EVENT_DISCONNECT) { args ->
+            if (isReleased.get()) return@on
             val reason = if (args.isNotEmpty()) args[0]?.toString() else "unknown"
-            Log.w("SocketIoService", "[TOGETHER_DIAG] Socket disconnected: reason=$reason")
-            // Mark local presence as RECONNECTING rather than clearing the room during brief drops
+            Log.w("SocketIoService", "[TOGETHER_DIAG] socket_disconnected reason=$reason intentional=${intentionalLeave.get()}")
+            rejoinInFlight.set(false)
+            if (intentionalLeave.get()) return@on
+            // Preserve room and mark local presence as RECONNECTING; heartbeat watchdog + reconnect handler restore cleanly.
             _activeRoom.update { current ->
                 if (current != null) {
                     val updatedParticipants = current.participants.map { p ->
@@ -410,11 +599,20 @@ class SocketIoRealtimeService(
             }
         }
 
+        socket?.on(Socket.EVENT_CONNECT_ERROR) { args ->
+            if (isReleased.get()) return@on
+            val reason = args.firstOrNull()?.toString() ?: "connect_error"
+            Log.w("SocketIoService", "[TOGETHER_DIAG] socket_connect_error reason=$reason")
+        }
+
         socket?.on("room:ended") { args ->
+            if (isReleased.get()) return@on
             val data = if (args.isNotEmpty()) args[0] as? JSONObject else null
             val reason = data?.optString("reason") ?: "Host ended party session"
-            Log.i("SocketIoService", "[TOGETHER_DIAG] Room ended: $reason")
+            Log.i("SocketIoService", "[TOGETHER_DIAG] room_ended reason=$reason")
+            intentionalLeave.set(true)
             stopHeartbeat()
+            isLocalHost = false
             _activeRoom.value = null
         }
 
@@ -1054,9 +1252,13 @@ class SocketIoRealtimeService(
         if (!isCreating.compareAndSet(false, true)) {
             return Result.failure(IllegalStateException("A room creation request is already in progress."))
         }
+        intentionalLeave.set(false)
+        isReleased.set(false)
+        consecutiveNotFoundErrors = 0
+        rejoinInFlight.set(false)
+        sessionGeneration.incrementAndGet()
+        lastHeartbeatAckAtMs.set(System.currentTimeMillis())
 
-        val randomDigits = (1000..9999).random()
-        val tempCode = "FM-$randomDigits"
         val roomName = name.ifBlank { "$hostName's Room" }
         val myUserId = localUserId
         participantNames[myUserId] = hostName
@@ -1082,12 +1284,10 @@ class SocketIoRealtimeService(
 
             val deferred = CompletableDeferred<Result<Room>>()
             pendingCreateDeferred = deferred
-            pendingCreateCode = tempCode
+            pendingCreateCode = null
             pendingCreateName = roomName
 
             val backendData = JSONObject().apply {
-                put("roomId", tempCode)
-                put("code", tempCode)
                 put("name", roomName)
                 put("description", description)
                 put("visibility", visibility)
@@ -1100,38 +1300,28 @@ class SocketIoRealtimeService(
             }
 
             try {
-                // Emit with ACK callback for confirmed room creation
+                // Emit with ACK callback so the backend generates and returns an authoritative unique code
                 socket?.emit("room:create", backendData, io.socket.client.Ack { args ->
                     try {
                         val res = if (args.isNotEmpty()) args[0] as? JSONObject else null
                         val success = res?.optBoolean("success", false) ?: false
                         if (success) {
                             val roomJson = res?.optJSONObject("room")
-                            val parsed = if (roomJson != null) {
-                                parseRoom(roomJson)
+                            if (roomJson != null) {
+                                val parsed = parseRoom(roomJson)
+                                if (parsed.code.isBlank()) {
+                                    if (deferred.isActive) {
+                                        deferred.complete(Result.failure(IllegalStateException("Backend did not return a valid room code.")))
+                                    }
+                                    return@Ack
+                                }
+                                _activeRoom.value = parsed
+                                if (deferred.isActive) deferred.complete(Result.success(parsed))
                             } else {
-                                Room(
-                                    id = "room_${System.currentTimeMillis()}",
-                                    name = roomName,
-                                    code = tempCode,
-                                    hostId = myUserId,
-                                    hostName = hostName,
-                                    description = description,
-                                    visibility = visibility,
-                                    coverUrl = coverUrl,
-                                    maxParticipants = maxParticipants,
-                                    isPublic = visibility == "PUBLIC",
-                                    participants = listOf(
-                                        Participant(myUserId, hostName, "#00F0FF", isHost = true, isListening = true)
-                                    ),
-                                    currentTrackId = null,
-                                    isPlaying = true,
-                                    playbackPositionMs = 0L,
-                                    currentTrack = null
-                                )
+                                if (deferred.isActive) {
+                                    deferred.complete(Result.failure(IllegalStateException("Backend did not return room details.")))
+                                }
                             }
-                            _activeRoom.value = parsed
-                            if (deferred.isActive) deferred.complete(Result.success(parsed))
                         } else {
                             val errorMsg = res?.optString("error")?.takeIf { it.isNotBlank() }
                                 ?: "Failed to create room."
@@ -1151,8 +1341,10 @@ class SocketIoRealtimeService(
                 deferred.await()
             }
             if (res.isSuccess) {
-                val codeToUse = res.getOrNull()?.code ?: tempCode
-                startHeartbeat(codeToUse)
+                val codeToUse = res.getOrNull()?.code
+                if (!codeToUse.isNullOrBlank()) {
+                    startHeartbeat(codeToUse)
+                }
             } else {
                 isLocalHost = false
                 _activeRoom.value = null
@@ -1160,8 +1352,8 @@ class SocketIoRealtimeService(
             res
         } catch (e: TimeoutCancellationException) {
             val current = _activeRoom.value
-            if (current != null && current.code.equals(tempCode, ignoreCase = true)) {
-                startHeartbeat(tempCode)
+            if (current != null && current.code.isNotBlank() && current.hostId == myUserId) {
+                startHeartbeat(current.code)
                 Result.success(current)
             } else {
                 isLocalHost = false
@@ -1189,7 +1381,14 @@ class SocketIoRealtimeService(
         if (!isJoining.compareAndSet(false, true)) {
             return Result.failure(IllegalStateException("A join request is already in progress."))
         }
+        intentionalLeave.set(false)
+        isReleased.set(false)
+        consecutiveNotFoundErrors = 0
+        rejoinInFlight.set(false)
+        sessionGeneration.incrementAndGet()
         isLocalHost = false
+        lastHeartbeatAckAtMs.set(System.currentTimeMillis())
+        Log.i("SocketIoService", "[TOGETHER_DIAG] join_request code=$normalizedCode userId=$localUserId")
 
         return try {
             if (socket?.connected() != true) {
@@ -1294,11 +1493,15 @@ class SocketIoRealtimeService(
     }
 
     override suspend fun leaveRoom(): Result<Unit> {
+        intentionalLeave.set(true)
+        sessionGeneration.incrementAndGet()
+        rejoinInFlight.set(false)
         stopHeartbeat()
         isLocalHost = false
         val currentRoom = _activeRoom.value
         val myUserId = localUserId
         val roomCodeToLeave = currentRoom?.code?.ifBlank { pendingJoinCode.orEmpty() } ?: pendingJoinCode.orEmpty()
+        Log.i("SocketIoService", "[TOGETHER_DIAG] intentional_leave code=$roomCodeToLeave userId=$myUserId")
         try {
             val data = JSONObject().apply {
                 if (roomCodeToLeave.isNotBlank()) {
@@ -1316,9 +1519,13 @@ class SocketIoRealtimeService(
     }
 
     override suspend fun endRoom(): Result<Unit> {
+        intentionalLeave.set(true)
+        sessionGeneration.incrementAndGet()
+        rejoinInFlight.set(false)
         stopHeartbeat()
         isLocalHost = false
         val currentRoom = _activeRoom.value
+        Log.i("SocketIoService", "[TOGETHER_DIAG] host_end_room code=${currentRoom?.code} userId=$localUserId")
         try {
             val myUserId = localUserId
             val data = JSONObject().apply {
@@ -1941,8 +2148,12 @@ class SocketIoRealtimeService(
      * Safely disconnects the socket, removes all event listeners, and purges state.
      */
     fun disconnectAndCleanup() {
+        isReleased.set(true)
+        sessionGeneration.incrementAndGet()
+        rejoinInFlight.set(false)
+        stopHeartbeat()
         try {
-            socket?.off()
+            detachSocketListeners(socket)
             socket?.disconnect()
             socket?.close()
         } catch (e: Throwable) {

@@ -47,8 +47,16 @@ fun LiquidGlassBackground(
         label = "animatedGlassSecondary"
     )
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val isPowerSave = remember(context) {
+        runCatching {
+            (context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager)?.isPowerSaveMode == true
+        }.getOrDefault(false)
+    }
+    val effectiveQuality = if (quality == VisualQuality.AUTO && isPowerSave) VisualQuality.BATTERY_SAVER else quality
+
     // Pause decorative infinite rendering loop when paused or in battery saver mode to preserve battery and CPU/GPU
-    val shouldAnimate = isPlaying && quality != VisualQuality.BATTERY_SAVER
+    val shouldAnimate = isPlaying && effectiveQuality != VisualQuality.BATTERY_SAVER
     val cycleDuration = (8000 / (0.8f + energyLevel * 0.6f)).toInt().coerceIn(3000, 10000)
 
     val progress = if (shouldAnimate) {

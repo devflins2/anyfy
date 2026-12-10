@@ -89,9 +89,15 @@ fun SearchScreen(
     onRetry: () -> Unit = {},
     hasMoreResults: Boolean = false,
     isLoadingMore: Boolean = false,
-    onLoadMore: () -> Unit = {}
+    onLoadMore: () -> Unit = {},
+    directMatchLabel: String? = null,
+    onOpenBrowse: () -> Unit = {},
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 140.dp,
+    recentSearchItems: List<com.example.data.repository.SearchHistoryItem> = emptyList(),
+    onSelectRecentSearchItem: (com.example.data.repository.SearchHistoryItem) -> Unit = { onSelectRecentSearch(it.query) },
+    onSearchSubmit: (String) -> Unit = {}
 ) {
-    val filters = listOf("All", "Songs", "Artists", "Albums", "Playlists")
+    val filters = listOf("All", "Songs", "Videos", "Artists", "Albums", "Playlists")
     val sortOptions = listOf("Relevance", "A-Z", "Recently Released")
 
     // Filter tracks dynamically: use live remote searchResults if present, or search in allTracks
@@ -157,11 +163,20 @@ fun SearchScreen(
     val hasAnyResult = filteredTracks.isNotEmpty() || filteredArtists.isNotEmpty() ||
             filteredAlbums.isNotEmpty() || filteredPlaylists.isNotEmpty()
 
+    val effectiveRecentItems = remember(recentSearchItems, recentSearches) {
+        if (recentSearchItems.isNotEmpty()) {
+            recentSearchItems
+        } else {
+            recentSearches.map { com.example.data.repository.SearchHistoryItem(query = it) }
+        }
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(bottom = 140.dp)
+            .statusBarsPadding()
+            .testTag("search_scroll_list"),
+        contentPadding = PaddingValues(bottom = bottomContentPadding)
     ) {
         // Search Bar & Filter Header
         item {
@@ -184,7 +199,8 @@ fun SearchScreen(
 
                 SearchBar(
                     query = query,
-                    onQueryChange = onQueryChange
+                    onQueryChange = onQueryChange,
+                    onSearchSubmit = onSearchSubmit
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -256,7 +272,7 @@ fun SearchScreen(
         // When query is blank: show recent searches, trending discoveries, and genre landscapes
         if (query.isBlank()) {
             // Recent Searches
-            if (recentSearches.isNotEmpty()) {
+            if (effectiveRecentItems.isNotEmpty()) {
                 item {
                     Row(
                         modifier = Modifier
@@ -275,6 +291,7 @@ fun SearchScreen(
                             style = FlinsTheme.typography.metadata,
                             color = Color(0xFFF0F0F0),
                             modifier = Modifier
+                                .testTag("clear_recent_searches_button")
                                 .clickable(onClick = onClearRecentSearches)
                                 .padding(4.dp)
                         )
@@ -285,11 +302,11 @@ fun SearchScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 20.dp)
                     ) {
-                        recentSearches.forEach { recent ->
+                        effectiveRecentItems.forEach { item ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onSelectRecentSearch(recent) }
+                                    .clickable { onSelectRecentSearchItem(item) }
                                     .padding(vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -301,13 +318,28 @@ fun SearchScreen(
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Text(
-                                    text = recent,
+                                    text = item.query,
                                     style = FlinsTheme.typography.body,
                                     color = FlinsTheme.colors.textPrimary,
                                     modifier = Modifier.weight(1f)
                                 )
+                                if (item.category.isNotBlank() && !item.category.equals("All", ignoreCase = true)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color(0xFF262626))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = item.category,
+                                            style = FlinsTheme.typography.metadata,
+                                            color = FlinsTheme.colors.textSecondary
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
                                 IconButton(
-                                    onClick = { onRemoveRecentSearch(recent) },
+                                    onClick = { onRemoveRecentSearch(item.query) },
                                     modifier = Modifier.size(24.dp)
                                 ) {
                                     Icon(
@@ -351,6 +383,41 @@ fun SearchScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // Quick Browse Charts & Moods entry point
+            item {
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF202020))
+                        .border(1.dp, Color(0xFF383838), RoundedCornerShape(16.dp))
+                        .clickable { onOpenBrowse() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "EXPLORE",
+                            style = FlinsTheme.typography.overline,
+                            color = FlinsTheme.colors.textMuted
+                        )
+                        Text(
+                            text = "Charts, Moods & Genres",
+                            style = FlinsTheme.typography.titleMedium,
+                            color = Color(0xFFF0F0F0)
+                        )
+                    }
+                    Text(
+                        text = "Open",
+                        style = FlinsTheme.typography.label,
+                        color = Color(0xFFBDBDBD)
+                    )
                 }
             }
 
@@ -471,13 +538,31 @@ fun SearchScreen(
                 }
             } else {
                 // Multi-Category Search Results
+                if (!directMatchLabel.isNullOrBlank()) {
+                    item(key = "direct_link_badge") {
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 20.dp, vertical = 6.dp)
+                                .clip(RoundedCornerShape(FlinsTheme.radii.pill))
+                                .background(Color(0xFF282828))
+                                .border(1.dp, Color(0xFF454545), RoundedCornerShape(FlinsTheme.radii.pill))
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = directMatchLabel,
+                                style = FlinsTheme.typography.metadata,
+                                color = Color(0xFFF0F0F0)
+                            )
+                        }
+                    }
+                }
 
-                // 1. Matching Songs
-                if ((selectedFilter == "All" || selectedFilter == "Songs") && filteredTracks.isNotEmpty()) {
+                // 1. Matching Songs / Videos
+                if ((selectedFilter == "All" || selectedFilter == "Songs" || selectedFilter == "Videos") && filteredTracks.isNotEmpty()) {
                     item(key = "header_songs") {
                         SectionHeader(
-                            overline = "Tracks (${filteredTracks.size})",
-                            title = "Songs"
+                            overline = if (selectedFilter == "Videos") "Music Videos (${filteredTracks.size})" else "Tracks (${filteredTracks.size})",
+                            title = if (selectedFilter == "Videos") "Videos" else "Songs"
                         )
                     }
                     items(filteredTracks, key = { "search_trk_${it.id}" }) { track ->

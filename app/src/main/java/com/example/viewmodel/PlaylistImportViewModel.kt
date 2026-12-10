@@ -84,6 +84,12 @@ class PlaylistImportViewModel(
     }
 
     fun fetchPlaylist() {
+        if (_step.value == ImportStep.EXTRACTING ||
+            _step.value == ImportStep.MATCHING ||
+            _step.value == ImportStep.IMPORTING
+        ) {
+            return
+        }
         val raw = _playlistUrl.value.trim()
         if (raw.isBlank()) {
             _errorMessage.value = "Please paste a public playlist URL first."
@@ -179,6 +185,7 @@ class PlaylistImportViewModel(
     }
 
     fun commitImport(userId: String) {
+        if (_step.value == ImportStep.IMPORTING) return
         val playlist = _extractedPlaylist.value ?: return
         val currentResults = _matchResults.value
 

@@ -61,6 +61,9 @@ fun AddToPlaylistBottomSheet(
     onCreateNewPlaylist: (name: String, description: String, privacy: String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val editablePlaylists = remember(playlists) {
+        playlists.filter { it.isEditable && it.sourceType != com.example.model.PlaylistSourceType.LIKED_SONGS }
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var isCreatingNew by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
@@ -313,8 +316,8 @@ fun AddToPlaylistBottomSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // User's Playlists List
-            if (playlists.isEmpty() && !isCreatingNew) {
+            // User's Editable Playlists List
+            if (editablePlaylists.isEmpty() && !isCreatingNew) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -347,7 +350,7 @@ fun AddToPlaylistBottomSheet(
                         .fillMaxWidth()
                         .height(300.dp)
                 ) {
-                    items(playlists, key = { it.id }) { playlist ->
+                    items(editablePlaylists, key = { it.id }) { playlist ->
                         val isAlreadyInPlaylist = playlist.trackIds.contains(track.id)
                         Row(
                             modifier = Modifier

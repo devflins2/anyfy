@@ -10,6 +10,7 @@ package com.example.service.lyrics
 import android.content.Context
 import android.util.Log
 import com.example.model.LyricsLine
+import com.example.model.LyricsWord
 import com.example.model.Track
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -33,7 +34,11 @@ class LyricsRepository private constructor(private val context: Context) {
         private const val LRCLIB_URL = "https://lrclib.net/api/get"
         private const val LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
         private const val SIMPMUSIC_LYRICS_URL = "https://api-lyrics.simpmusic.org/v1/lyrics"
+        private const val BETTER_LYRICS_URL = "https://lyrics-api.boidu.dev/getLyrics"
         private const val USER_AGENT = "Anyfy/2.0 (Android; SimpMusic-Engine)"
+        private const val PREFS_LYRICS_OFFSET = "anyfy_lyrics_offsets"
+        private const val MIN_OFFSET_MS = -5000L
+        private const val MAX_OFFSET_MS = 5000L
 
         @Volatile
         private var instance: LyricsRepository? = null
@@ -44,13 +49,27 @@ class LyricsRepository private constructor(private val context: Context) {
             }
         }
 
+        private fun parseTimeComponentsToMs(minsStr: String, secsStr: String, millisRaw: String?): Long {
+            val mins = minsStr.toLongOrNull() ?: 0L
+            val secs = secsStr.toLongOrNull() ?: 0L
+            val raw = millisRaw.orEmpty()
+            val millis = when (raw.length) {
+                1 -> raw.toLongOrNull()?.times(100) ?: 0L
+                2 -> raw.toLongOrNull()?.times(10) ?: 0L
+                3 -> raw.toLongOrNull() ?: 0L
+                else -> 0L
+            }
+            return (mins * 60 + secs) * 1000L + millis
+        }
+
         /**
          * Parses standard LRC timed lyrics format: [mm:ss.xx] Lyric text
-         * Supports multiple timestamps per line and varied millisecond precisions.
+         * and Enhanced LRC <mm:ss.xx> inline word tags when genuinely present.
          */
         fun parseLrc(lrcText: String): List<LyricsLine> {
             val lines = mutableListOf<LyricsLine>()
             val tagRegex = Regex("""\[(\d{1,2}):(\d{2})(?:[.:,](\d{1,3}))?\]""")
+            val inlineWordRegex = Regex("""<(\d{1,2}):(\d{2})(?:[.:,](\d{1,3}))?>([^<\r\n]*)""")
 
             for (rawLine in lrcText.lines()) {
                 val trimmed = rawLine.trim()
@@ -60,21 +79,40 @@ class LyricsRepository private constructor(private val context: Context) {
                 if (matches.isEmpty()) continue
 
                 val lastMatch = matches.last()
-                val text = trimmed.substring(lastMatch.range.last + 1).trim()
-                if (text.isBlank()) continue
+                val rawBody = trimmed.substring(lastMatch.range.last + 1).trim()
+                if (rawBody.isBlank()) continue
+
+                val wordMatches = inlineWordRegex.findAll(rawBody).toList()
+                val parsedWords = if (wordMatches.isNotEmpty()) {
+                    wordMatches.mapNotNull { wm ->
+                        val wText = wm.groupValues[4].trim()
+                        if (wText.isBlank()) null
+                        else {
+                            val wTime = parseTimeComponentsToMs(
+                                wm.groupValues[1],
+                                wm.groupValues[2],
+                                wm.groupValues.getOrNull(3)
+                            )
+                            LyricsWord(startMs = wTime, text = wText)
+                        }
+                    }
+                } else emptyList()
+
+                val cleanText = if (wordMatches.isNotEmpty()) {
+                    rawBody.replace(Regex("""<\d{1,2}:\d{2}(?:[.:,]\d{1,3})?>"""), " ")
+                        .replace(Regex("""\s+"""), " ")
+                        .trim()
+                } else rawBody
+
+                if (cleanText.isBlank()) continue
 
                 for (match in matches) {
-                    val mins = match.groupValues[1].toLongOrNull() ?: 0L
-                    val secs = match.groupValues[2].toLongOrNull() ?: 0L
-                    val rawMillis = match.groupValues.getOrNull(3) ?: ""
-                    val millis = when (rawMillis.length) {
-                        1 -> rawMillis.toLongOrNull()?.times(100) ?: 0L
-                        2 -> rawMillis.toLongOrNull()?.times(10) ?: 0L
-                        3 -> rawMillis.toLongOrNull() ?: 0L
-                        else -> 0L
-                    }
-                    val timeMs = (mins * 60 + secs) * 1000L + millis
-                    lines.add(LyricsLine(timeMs = timeMs, text = text))
+                    val timeMs = parseTimeComponentsToMs(
+                        match.groupValues[1],
+                        match.groupValues[2],
+                        match.groupValues.getOrNull(3)
+                    )
+                    lines.add(LyricsLine(timeMs = timeMs, text = cleanText, words = parsedWords, isSynced = true))
                 }
             }
             return lines.sortedBy { it.timeMs }
@@ -82,14 +120,22 @@ class LyricsRepository private constructor(private val context: Context) {
 
         /**
          * Converts plain text lyrics into sequential LyricsLine entries without fake timestamps.
-         * timeMs is set to -1L to distinguish plain text lyrics from synchronized lyrics.
+         * timeMs is set to -1L and isSynced = false.
          */
         fun parsePlainLyrics(plainText: String, durationSeconds: Int = 180): List<LyricsLine> {
             val rawLines = plainText.lines().map { it.trim() }.filter { it.isNotBlank() }
             if (rawLines.isEmpty()) return emptyList()
             return rawLines.map { text ->
-                LyricsLine(timeMs = -1L, text = text)
+                LyricsLine(timeMs = -1L, text = text, words = emptyList(), isSynced = false)
             }
+        }
+
+        fun applyLyricsOffset(positionMs: Long, offsetMs: Long): Long =
+            (positionMs + offsetMs).coerceAtLeast(0L)
+
+        fun getActiveWordIndex(line: LyricsLine, effectivePositionMs: Long): Int {
+            if (line.words.isEmpty()) return -1
+            return line.words.indexOfLast { it.startMs <= effectivePositionMs }
         }
     }
 
@@ -196,6 +242,27 @@ class LyricsRepository private constructor(private val context: Context) {
             }
         }
 
+        // 6. Try BetterLyrics public fallback
+        if (result.isEmpty()) {
+            try {
+                val bUrl = "$BETTER_LYRICS_URL?s=${URLEncoder.encode(cleanTitle, "UTF-8")}&a=${URLEncoder.encode(cleanArtist, "UTF-8")}&d=$duration"
+                val obj = executeGetJson(bUrl)
+                val synced = obj?.optString("syncedLyrics").takeUnless { it.isNullOrBlank() }
+                    ?: obj?.optString("lrc").takeUnless { it.isNullOrBlank() }
+                if (!synced.isNullOrBlank()) {
+                    result = parseLrc(synced)
+                } else {
+                    val plain = obj?.optString("plainLyrics").takeUnless { it.isNullOrBlank() }
+                        ?: obj?.optString("lyrics").takeUnless { it.isNullOrBlank() }
+                    if (!plain.isNullOrBlank()) {
+                        result = parsePlainLyrics(plain, duration)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "BetterLyrics fallback unavailable for ${track.title}: ${e.message}")
+            }
+        }
+
         if (result.isNotEmpty()) {
             memoryCache[cacheKey] = result
             saveToDisk(cacheKey, result)
@@ -277,6 +344,17 @@ class LyricsRepository private constructor(private val context: Context) {
                 arr.put(JSONObject().apply {
                     put("timeMs", line.timeMs)
                     put("text", line.text)
+                    put("isSynced", line.isSynced)
+                    if (line.words.isNotEmpty()) {
+                        val wArr = JSONArray()
+                        for (w in line.words) {
+                            wArr.put(JSONObject().apply {
+                                put("startMs", w.startMs)
+                                put("text", w.text)
+                            })
+                        }
+                        put("words", wArr)
+                    }
                 })
             }
             file.writeText(arr.toString(), Charsets.UTF_8)
@@ -284,24 +362,102 @@ class LyricsRepository private constructor(private val context: Context) {
     }
 
     private fun loadFromDisk(key: String): List<LyricsLine>? {
+        val offlineFile = File(File(context.filesDir, "offline_lyrics"), "$key.json")
+        val targetFile = if (offlineFile.exists()) offlineFile else File(lyricsDir, "$key.json")
         return try {
-            val file = File(lyricsDir, "$key.json")
-            if (!file.exists()) return null
-            val text = file.readText(Charsets.UTF_8)
+            if (!targetFile.exists()) return null
+            val text = targetFile.readText(Charsets.UTF_8)
             val arr = JSONArray(text)
             val list = mutableListOf<LyricsLine>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val timeMs = obj.optLong("timeMs", 0L)
                 val lineText = obj.optString("text", "")
+                val isSynced = obj.optBoolean("isSynced", timeMs >= 0L)
+                val wArr = obj.optJSONArray("words")
+                val words = if (wArr != null) {
+                    (0 until wArr.length()).mapNotNull { wi ->
+                        val wo = wArr.optJSONObject(wi) ?: return@mapNotNull null
+                        val wt = wo.optString("text", "")
+                        if (wt.isBlank()) null else LyricsWord(startMs = wo.optLong("startMs", 0L), text = wt)
+                    }
+                } else emptyList()
                 if (lineText.isNotBlank()) {
-                    list.add(LyricsLine(timeMs = timeMs, text = lineText))
+                    list.add(LyricsLine(timeMs = timeMs, text = lineText, words = words, isSynced = isSynced))
                 }
             }
             list.ifEmpty { null }
         } catch (_: Exception) {
             null
         }
+    }
+
+    fun getLyricsOffsetMs(trackId: String): Long {
+        val clean = "lyr_${trackId.removePrefix("yt_")}"
+        return try {
+            context.getSharedPreferences(PREFS_LYRICS_OFFSET, Context.MODE_PRIVATE)
+                .getLong(clean, 0L)
+                .coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
+        } catch (_: Exception) { 0L }
+    }
+
+    fun setLyricsOffsetMs(trackId: String, offsetMs: Long): Long {
+        val clamped = offsetMs.coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
+        val clean = "lyr_${trackId.removePrefix("yt_")}"
+        try {
+            context.getSharedPreferences(PREFS_LYRICS_OFFSET, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(clean, clamped)
+                .apply()
+        } catch (_: Exception) {}
+        return clamped
+    }
+
+    fun isOfflinePinned(trackId: String): Boolean {
+        val offlineDir = File(context.filesDir, "offline_lyrics")
+        return File(offlineDir, "lyr_${trackId.removePrefix("yt_")}.json").exists()
+    }
+
+    fun pinOfflineLyrics(trackId: String, lines: List<LyricsLine>): Boolean {
+        if (lines.isEmpty()) return false
+        return try {
+            val key = "lyr_${trackId.removePrefix("yt_")}"
+            memoryCache[key] = lines
+            saveToDisk(key, lines)
+            val cacheFile = File(lyricsDir, "$key.json")
+            val offlineDir = File(context.filesDir, "offline_lyrics").apply { mkdirs() }
+            if (cacheFile.exists()) {
+                cacheFile.copyTo(File(offlineDir, "$key.json"), overwrite = true)
+                true
+            } else false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun unpinOfflineLyrics(trackId: String) {
+        val key = "lyr_${trackId.removePrefix("yt_")}"
+        runCatching { File(context.filesDir, "offline_lyrics/$key.json").delete() }
+    }
+
+    fun saveCustomLrc(trackId: String, rawLrcOrPlain: String): List<LyricsLine> {
+        val key = "lyr_${trackId.removePrefix("yt_")}"
+        val parsed = parseLrc(rawLrcOrPlain).ifEmpty { parsePlainLyrics(rawLrcOrPlain) }
+        if (parsed.isNotEmpty()) {
+            memoryCache[key] = parsed
+            saveToDisk(key, parsed)
+        }
+        return parsed
+    }
+
+    fun linesToEditableLrc(lines: List<LyricsLine>): String = lines.joinToString("\n") { line ->
+        if (line.timeMs >= 0L) {
+            val totalSec = line.timeMs / 1000L
+            val mins = totalSec / 60L
+            val secs = totalSec % 60L
+            val cs = (line.timeMs % 1000L) / 10L
+            String.format(java.util.Locale.US, "[%02d:%02d.%02d]%s", mins, secs, cs, line.text)
+        } else line.text
     }
 }
 

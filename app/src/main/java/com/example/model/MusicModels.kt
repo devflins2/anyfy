@@ -1,8 +1,15 @@
 package com.example.model
 
+data class LyricsWord(
+    val startMs: Long,
+    val text: String
+)
+
 data class LyricsLine(
     val timeMs: Long,
-    val text: String
+    val text: String,
+    val words: List<LyricsWord> = emptyList(),
+    val isSynced: Boolean = timeMs >= 0L
 )
 
 data class Track(
@@ -25,9 +32,12 @@ data class Track(
 ) {
     val durationFormatted: String
         get() {
-            val minutes = durationSeconds / 60
+            if (durationSeconds <= 0) return "--:--"
+            val hours = durationSeconds / 3600
+            val minutes = (durationSeconds % 3600) / 60
             val seconds = durationSeconds % 60
-            return "%d:%02d".format(minutes, seconds)
+            return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, seconds)
+            else "%d:%02d".format(minutes, seconds)
         }
 
     val cleanVideoId: String?
@@ -169,9 +179,9 @@ data class Artist(
     val name: String,
     val artwork: String,
     val bannerArtwork: String = "",
-    val monthlyListeners: String = "2.4M",
-    val bio: String = "Creating cinematic soundscapes and future-ambient electronics.",
-    val genres: List<String> = listOf("Ambient", "Electronic", "Downtempo"),
+    val monthlyListeners: String = "",
+    val bio: String = "",
+    val genres: List<String> = emptyList(),
     val popularTrackIds: List<String> = emptyList(),
     val tracks: List<Track> = emptyList(),
     val albums: List<Album> = emptyList(),
@@ -204,6 +214,24 @@ data class Album(
         get() = artwork.ifBlank { bannerArtwork }
 }
 
+enum class PlaylistSourceType {
+    USER_OWNED,
+    SAVED_PUBLIC,
+    PUBLIC_UNSAVED,
+    CHART,
+    MOOD_GENRE,
+    LOCAL_CREATED,
+    IMPORTED,
+    LIKED_SONGS;
+
+    companion object {
+        fun fromString(raw: String?): PlaylistSourceType {
+            if (raw.isNullOrBlank()) return USER_OWNED
+            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: USER_OWNED
+        }
+    }
+}
+
 data class Playlist(
     val id: String,
     val name: String,
@@ -211,7 +239,13 @@ data class Playlist(
     val artwork: String = "",
     val trackIds: List<String> = emptyList(),
     val isUserCreated: Boolean = false,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val trackCount: Int = trackIds.size,
+    val subtitle: String = "",
+    val sourceType: PlaylistSourceType = if (isUserCreated) PlaylistSourceType.USER_OWNED else PlaylistSourceType.PUBLIC_UNSAVED,
+    val isSavedInLibrary: Boolean = isUserCreated,
+    val isEditable: Boolean = isUserCreated,
+    val ownerName: String = subtitle
 )
 
 enum class MemberStatus {

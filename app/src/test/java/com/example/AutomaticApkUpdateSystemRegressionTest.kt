@@ -109,8 +109,9 @@ class AutomaticApkUpdateSystemRegressionTest {
     // =========================================================================
     @Test
     fun test02_newOptionalUpdateAvailable_transitionsToUpdateAvailable() = runTest(testDispatcher) {
+        val nextVersion = BuildConfig.VERSION_CODE + 5
         val repo = object : UpdateRepository {
-            override suspend fun fetchManifest(manifestUrl: String) = Result.success(createSampleManifest(versionCode = 105, mandatory = false))
+            override suspend fun fetchManifest(manifestUrl: String) = Result.success(createSampleManifest(versionCode = nextVersion, mandatory = false))
             override fun getDismissedVersionCode() = -1
             override fun setDismissedVersionCode(versionCode: Int) {}
             override fun getLastCheckTimestamp() = 0L
@@ -127,7 +128,7 @@ class AutomaticApkUpdateSystemRegressionTest {
         assertTrue("Status must be UpdateAvailable", status is UpdateStatus.UpdateAvailable)
         val updateAvailable = status as UpdateStatus.UpdateAvailable
         assertFalse("Must be optional update", updateAvailable.isMandatory)
-        assertEquals(105, updateAvailable.manifest.versionCode)
+        assertEquals(nextVersion, updateAvailable.manifest.versionCode)
     }
 
     // =========================================================================
@@ -135,9 +136,10 @@ class AutomaticApkUpdateSystemRegressionTest {
     // =========================================================================
     @Test
     fun test03_mandatoryUpdateAvailable_setsMandatoryFlagAndDisallowsDismissalBypass() = runTest(testDispatcher) {
+        val nextVersion = BuildConfig.VERSION_CODE + 5
         val repo = object : UpdateRepository {
-            override suspend fun fetchManifest(manifestUrl: String) = Result.success(createSampleManifest(versionCode = 105, mandatory = true))
-            override fun getDismissedVersionCode() = 105 // previously dismissed
+            override suspend fun fetchManifest(manifestUrl: String) = Result.success(createSampleManifest(versionCode = nextVersion, mandatory = true))
+            override fun getDismissedVersionCode() = nextVersion // previously dismissed
             override fun setDismissedVersionCode(versionCode: Int) {}
             override fun getLastCheckTimestamp() = 0L
             override fun setLastCheckTimestamp(timestamp: Long) {}
@@ -161,7 +163,8 @@ class AutomaticApkUpdateSystemRegressionTest {
     @Test
     fun test04_userDismissesOptionalUpdate_persistsDismissalAndSuppressesRepeatedPopups() = runTest(testDispatcher) {
         val defaultRepo = DefaultUpdateRepository(context)
-        val sampleManifest = createSampleManifest(versionCode = 105, mandatory = false)
+        val nextVersion = BuildConfig.VERSION_CODE + 5
+        val sampleManifest = createSampleManifest(versionCode = nextVersion, mandatory = false)
 
         val repo = object : UpdateRepository by defaultRepo {
             override suspend fun fetchManifest(manifestUrl: String) = Result.success(sampleManifest)
@@ -175,7 +178,7 @@ class AutomaticApkUpdateSystemRegressionTest {
 
         // User dismisses
         manager.dismissUpdate()
-        assertEquals(105, repo.getDismissedVersionCode())
+        assertEquals(nextVersion, repo.getDismissedVersionCode())
         assertTrue("Status resets to Idle upon dismissal", manager.updateStatus.value is UpdateStatus.Idle)
 
         // Subsequent non-forced check suppresses popup

@@ -2,13 +2,18 @@ package com.example.ui.screens.player
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.ui.draw.clipToBounds
+import com.example.ui.components.BackdropBlurTransformation
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -31,8 +36,10 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FormatQuote
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QueueMusic
@@ -41,7 +48,10 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.SpeakerGroup
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -49,12 +59,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -85,7 +97,14 @@ import com.example.ui.theme.FlinsPink
 import com.example.ui.theme.FlinsTheme
 import com.example.service.PlayerStatus
 import com.example.ui.theme.FlinsWarning
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import com.example.ui.theme.FlinsViolet
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -120,6 +139,15 @@ fun FullPlayerScreen(
     onClose: () -> Unit,
     onArtistClick: ((String) -> Unit)? = null,
     albumArtworkProvider: ((String) -> String?)? = null,
+    playbackSpeed: Float = 1.0f,
+    sleepTimerRemainingSeconds: Int? = null,
+    isSleepTimerEndOfSong: Boolean = false,
+    onOpenEqualizer: (() -> Unit)? = null,
+    onOpenSleepTimer: (() -> Unit)? = null,
+    onOpenPlaybackSpeed: (() -> Unit)? = null,
+    onOpenAudioOutput: (() -> Unit)? = null,
+    onOpenComments: (() -> Unit)? = null,
+    onUpdateLyrics: ((String, List<com.example.model.LyricsLine>) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onClose)
@@ -127,8 +155,9 @@ fun FullPlayerScreen(
     var isSeeking by remember(track.id) { mutableStateOf(false) }
     var seekFraction by remember(track.id) { mutableFloatStateOf(0f) }
 
-    val effectiveDurationMs = if (durationMs > 0) durationMs else (track.durationSeconds * 1000L).coerceAtLeast(1000L)
-    val actualFraction = (currentPositionMs.toFloat() / effectiveDurationMs).coerceIn(0f, 1f)
+    val knownDurationMs = if (durationMs > 0L) durationMs else (track.durationSeconds * 1000L).coerceAtLeast(0L)
+    val effectiveDurationMs = knownDurationMs.coerceAtLeast(1000L)
+    val actualFraction = if (knownDurationMs > 0L) (currentPositionMs.toFloat() / knownDurationMs).coerceIn(0f, 1f) else 0f
     val displayFraction = if (isSeeking) seekFraction else actualFraction
 
     // Helper formatter for time
@@ -139,81 +168,158 @@ fun FullPlayerScreen(
         return "%d:%02d".format(mins, secs)
     }
 
+    val playerContext = androidx.compose.ui.platform.LocalContext.current
+    val isPowerSaveMode = remember(playerContext) {
+        runCatching {
+            (playerContext.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager)?.isPowerSaveMode == true
+        }.getOrDefault(false)
+    }
+    val effectiveQuality = remember(visualQuality, isPowerSaveMode) {
+        when {
+            visualQuality == VisualQuality.AUTO && isPowerSaveMode -> VisualQuality.BATTERY_SAVER
+            visualQuality == VisualQuality.AUTO -> VisualQuality.BALANCED
+            else -> visualQuality
+        }
+    }
+    val backdropDim = when (effectiveQuality) {
+        VisualQuality.HIGH -> 120
+        VisualQuality.BALANCED, VisualQuality.AUTO -> 96
+        VisualQuality.BATTERY_SAVER -> 64
+    }
+    val backdropBlurRadius = when (effectiveQuality) {
+        VisualQuality.HIGH -> 18
+        VisualQuality.BALANCED, VisualQuality.AUTO -> 14
+        VisualQuality.BATTERY_SAVER -> 6
+    }
+    val backdropAlpha = when (effectiveQuality) {
+        VisualQuality.HIGH -> 0.44f
+        VisualQuality.BALANCED, VisualQuality.AUTO -> 0.38f
+        VisualQuality.BATTERY_SAVER -> 0.24f
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(FlinsDarkBg)
     ) {
-        // 1. Dynamic Liquid Glass living reactive environment behind the player (Section 19)
+        // 1. Monochrome blurred artwork backdrop with controlled crop, aspect preservation, and smooth crossfade
+        val backdropCandidates = remember(track.id, track.artwork, track.bannerArtwork) {
+            buildList {
+                val primaryArt = track.displayArtwork.trim()
+                if (primaryArt.startsWith("http", ignoreCase = true)) {
+                    add(primaryArt)
+                }
+                track.resolveBannerHierarchy(albumArtworkProvider).forEach { candidate ->
+                    if (candidate.url.startsWith("http", ignoreCase = true) && !contains(candidate.url)) {
+                        add(candidate.url)
+                    }
+                }
+            }
+        }
+        var activeBackdropIndex by remember(track.id) { androidx.compose.runtime.mutableIntStateOf(0) }
+        val activeBackdropUrl = backdropCandidates.getOrNull(activeBackdropIndex).orEmpty()
+
+        Crossfade(
+            targetState = Triple(track.id, activeBackdropUrl, effectiveQuality),
+            animationSpec = tween(durationMillis = if (effectiveQuality == VisualQuality.BATTERY_SAVER) 0 else 420),
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+                .testTag("player_blurred_backdrop"),
+            label = "playerBackdropCrossfade"
+        ) { (targetTrackId, targetUrl, targetQuality) ->
+            val blurKey = "${targetTrackId}_${targetQuality.name}_$targetUrl"
+            if (targetUrl.isNotBlank()) {
+                androidx.compose.runtime.key(blurKey) {
+                    coil.compose.SubcomposeAsyncImage(
+                        model = coil.request.ImageRequest.Builder(playerContext)
+                            .data(targetUrl)
+                            .memoryCacheKey("bg_blur_${backdropDim}_${backdropBlurRadius}_$targetUrl")
+                            .diskCacheKey("bg_blur_${backdropDim}_${backdropBlurRadius}_$targetUrl")
+                            .size(backdropDim, backdropDim)
+                            .transformations(
+                                BackdropBlurTransformation(
+                                    targetMaxDim = backdropDim,
+                                    blurRadius = backdropBlurRadius,
+                                    saturation = 0.20f
+                                )
+                            )
+                            .crossfade(false)
+                            .build(),
+                        contentDescription = null,
+                        alignment = Alignment.Center,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                // Slight scale prevents blur edge vignetting while preserving aspect ratio
+                                scaleX = 1.15f
+                                scaleY = 1.15f
+                                alpha = backdropAlpha
+                            },
+                        onSuccess = {
+                            com.example.service.diagnostics.BannerDiagnosticLogger.logBannerLoaded(
+                                trackId = targetTrackId,
+                                albumId = track.albumId,
+                                availableThumbnailCount = backdropCandidates.size,
+                                selectedArtworkUrl = targetUrl,
+                                success = true,
+                                fallbackLevel = "BLURRED_MONOCHROME_BACKDROP"
+                            )
+                        },
+                        onError = { state ->
+                            com.example.service.diagnostics.BannerDiagnosticLogger.logBannerLoaded(
+                                trackId = targetTrackId,
+                                albumId = track.albumId,
+                                availableThumbnailCount = backdropCandidates.size,
+                                selectedArtworkUrl = targetUrl,
+                                success = false,
+                                fallbackLevel = "BLURRED_MONOCHROME_BACKDROP",
+                                errorMessage = state.result.throwable.message
+                            )
+                            if (activeBackdropIndex < backdropCandidates.lastIndex) {
+                                activeBackdropIndex++
+                            }
+                        }
+                    )
+                }
+            } else {
+                // Missing-artwork monochrome ambient fallback
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(Color(0xFF232328), FlinsDarkBg)
+                            )
+                        )
+                )
+            }
+        }
+
+        // 2. Subtle Liquid Glass reactive aura synchronized with Dynamic Backdrop Quality
         LiquidGlassBackground(
             primaryColorHex = track.paletteColorHex,
             isPlaying = isPlaying,
             bassPulse = bassPulse,
             beatDeformation = beatDeformation,
             energyLevel = energyLevel,
-            quality = visualQuality
+            quality = effectiveQuality,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = 0.45f }
         )
 
-        // 2. High-res widescreen banner artwork background with universal 4-tier fallback hierarchy
-        val bannerCandidates = remember(track.id, track.bannerArtwork, track.artwork) {
-            track.resolveBannerHierarchy(albumArtworkProvider)
-        }
-        var activeBannerIndex by remember(track.id) { androidx.compose.runtime.mutableIntStateOf(0) }
-
-        if (bannerCandidates.isNotEmpty() && activeBannerIndex in bannerCandidates.indices) {
-            val candidate = bannerCandidates[activeBannerIndex]
-            androidx.compose.runtime.key(track.id, activeBannerIndex) {
-                coil.compose.SubcomposeAsyncImage(
-                    model = coil.request.ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
-                        .data(candidate.url)
-                        .memoryCacheKey("${track.id}_banner_${candidate.level.code}_${candidate.url}")
-                        .diskCacheKey("${track.id}_banner_${candidate.level.code}_${candidate.url}")
-                        .crossfade(300)
-                        .build(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(alpha = 0.28f),
-                    onSuccess = {
-                        com.example.service.diagnostics.BannerDiagnosticLogger.logBannerLoaded(
-                            trackId = track.id,
-                            albumId = track.albumId,
-                            availableThumbnailCount = bannerCandidates.size,
-                            selectedArtworkUrl = candidate.url,
-                            success = true,
-                            fallbackLevel = candidate.level.name
-                        )
-                    },
-                    onError = { state ->
-                        com.example.service.diagnostics.BannerDiagnosticLogger.logBannerLoaded(
-                            trackId = track.id,
-                            albumId = track.albumId,
-                            availableThumbnailCount = bannerCandidates.size,
-                            selectedArtworkUrl = candidate.url,
-                            success = false,
-                            fallbackLevel = candidate.level.name,
-                            errorMessage = state.result.throwable.message
-                        )
-                        if (activeBannerIndex < bannerCandidates.lastIndex) {
-                            activeBannerIndex++
-                        }
-                    }
-                )
-            }
-        }
-
-        // 3. Dark gradient overlay for text readability
+        // 3. Controlled dark monochrome gradient scrim ensuring uniform lighting and high UI contrast
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
-                        colors = listOf(
-                            Color(0x8807070A),
-                            Color(0xCC07070A),
-                            FlinsDarkBg.copy(alpha = 0.95f)
-                        )
+                        0.0f to Color(0xB809090B),
+                        0.28f to Color(0x70101014),
+                        0.60f to Color(0xBA0B0B0D),
+                        1.0f to Color(0xF708080A)
                     )
                 )
         )
@@ -278,87 +384,295 @@ fun FullPlayerScreen(
 
             // Center Content: Artwork OR Synchronized Lyrics (Section 23)
             if (isLyricsMode) {
-                // Synced Lyrics View
-                Box(
+                val context = androidx.compose.ui.platform.LocalContext.current
+                val lyricsRepo = remember(context) { com.example.service.lyrics.LyricsRepository.getInstance(context) }
+                var offsetMs by remember(track.id) { mutableLongStateOf(lyricsRepo.getLyricsOffsetMs(track.id)) }
+                var isPinnedOffline by remember(track.id) { mutableStateOf(lyricsRepo.isOfflinePinned(track.id)) }
+                var isShareSelecting by remember(track.id) { mutableStateOf(false) }
+                val selectedShareLines = remember(track.id) { mutableStateListOf<Int>() }
+                var isLrcEditorOpen by remember(track.id) { mutableStateOf(false) }
+
+                if (isLrcEditorOpen) {
+                    var editableLrc by remember(track.id) { mutableStateOf(lyricsRepo.linesToEditableLrc(track.lyrics)) }
+                    AlertDialog(
+                        onDismissRequest = { isLrcEditorOpen = false },
+                        containerColor = Color(0xFF1A1A1A),
+                        title = { Text("Edit Lyrics / LRC", style = FlinsTheme.typography.title, color = FlinsTheme.colors.textPrimary) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    "Use [mm:ss.xx] timestamps for synced lines or plain text.",
+                                    style = FlinsTheme.typography.metadata,
+                                    color = FlinsTheme.colors.textMuted
+                                )
+                                androidx.compose.material3.OutlinedTextField(
+                                    value = editableLrc,
+                                    onValueChange = { editableLrc = it },
+                                    modifier = Modifier.fillMaxWidth().height(220.dp),
+                                    textStyle = FlinsTheme.typography.metadata.copy(color = FlinsTheme.colors.textPrimary)
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                val updated = lyricsRepo.saveCustomLrc(track.id, editableLrc)
+                                if (updated.isNotEmpty()) onUpdateLyrics?.invoke(track.id, updated)
+                                isLrcEditorOpen = false
+                            }) {
+                                Text("Save", color = Color(0xFFF0F0F0), style = FlinsTheme.typography.button)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { isLrcEditorOpen = false }) {
+                                Text("Cancel", color = FlinsTheme.colors.textMuted, style = FlinsTheme.typography.button)
+                            }
+                        }
+                    )
+                }
+
+                // Synced / Enhanced Lyrics View
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .padding(vertical = 16.dp)
+                        .padding(vertical = 8.dp)
                 ) {
-                    if (track.lyrics.isEmpty()) {
-                        EmptyState(
-                            title = "Instrumental Frequency",
-                            subtitle = "No words recorded for this soundscape. Enjoy the organic flow.",
-                            icon = Icons.Default.FormatQuote
+                    val hasTimedLyrics = remember(track.lyrics) { track.lyrics.any { it.timeMs >= 0L } }
+                    val effectivePosMs = com.example.service.lyrics.LyricsRepository.applyLyricsOffset(currentPositionMs, offsetMs)
+
+                    // Top lyric status & share confirmation bar
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = when {
+                                track.lyrics.isEmpty() -> "LYRICS"
+                                track.lyrics.any { it.words.isNotEmpty() } -> "WORD-SYNCED LRC"
+                                hasTimedLyrics -> "SYNCED LYRICS"
+                                else -> "PLAIN LYRICS (UNTIMED)"
+                            },
+                            style = FlinsTheme.typography.overline,
+                            color = FlinsTheme.colors.textMuted
                         )
-                    } else {
-                        val listState = rememberLazyListState()
-                        val hasTimedLyrics = remember(track.lyrics) {
-                            track.lyrics.any { it.timeMs >= 0L }
+                        if (isShareSelecting && selectedShareLines.isNotEmpty()) {
+                            Text(
+                                text = "Export (${selectedShareLines.size}/4)",
+                                style = FlinsTheme.typography.label,
+                                color = Color(0xFFF0F0F0),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(FlinsTheme.radii.pill))
+                                    .background(Color(0xFF383838))
+                                    .clickable {
+                                        val picked = selectedShareLines.sorted().mapNotNull { track.lyrics.getOrNull(it)?.text }
+                                        com.example.ui.screens.lyrics.LyricCardExporter.shareLyricCard(context, track, picked)
+                                        isShareSelecting = false
+                                        selectedShareLines.clear()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
                         }
-                        val currentLineIndex = remember(currentPositionMs, track.lyrics, hasTimedLyrics) {
-                            if (hasTimedLyrics) {
-                                val idx = track.lyrics.indexOfLast { it.timeMs in 0L..currentPositionMs }
-                                if (idx >= 0) idx else 0
-                            } else {
-                                -1
+                    }
+
+                    Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                        if (track.lyrics.isEmpty()) {
+                            EmptyState(
+                                title = "Instrumental Frequency",
+                                subtitle = "No lyrics returned from LRCLIB, SimpMusic Lyrics, or BetterLyrics.",
+                                icon = Icons.Default.FormatQuote
+                            )
+                        } else {
+                            val listState = rememberLazyListState()
+                            val currentLineIndex = remember(effectivePosMs, track.lyrics, hasTimedLyrics) {
+                                if (hasTimedLyrics) {
+                                    val idx = track.lyrics.indexOfLast { it.timeMs in 0L..effectivePosMs }
+                                    if (idx >= 0) idx else 0
+                                } else -1
                             }
-                        }
 
-                        // Track manual user scroll to pause auto-scrolling for 3 seconds
-                        var lastUserScrollTime by remember { mutableLongStateOf(0L) }
-                        if (listState.isScrollInProgress) {
-                            lastUserScrollTime = System.currentTimeMillis()
-                        }
+                            var lastUserScrollTime by remember { mutableLongStateOf(0L) }
+                            if (listState.isScrollInProgress) {
+                                lastUserScrollTime = System.currentTimeMillis()
+                            }
 
-                        LaunchedEffect(currentLineIndex) {
-                            if (hasTimedLyrics && currentLineIndex >= 0) {
-                                val timeSinceUserScroll = System.currentTimeMillis() - lastUserScrollTime
-                                if (timeSinceUserScroll > 3000L) {
-                                    listState.animateScrollToItem((currentLineIndex - 2).coerceAtLeast(0))
+                            LaunchedEffect(currentLineIndex) {
+                                if (hasTimedLyrics && currentLineIndex >= 0 && !isShareSelecting) {
+                                    if (System.currentTimeMillis() - lastUserScrollTime > 3000L) {
+                                        listState.animateScrollToItem((currentLineIndex - 2).coerceAtLeast(0))
+                                    }
                                 }
                             }
-                        }
 
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(20.dp),
-                            contentPadding = PaddingValues(vertical = 40.dp)
-                        ) {
-                            itemsIndexed(track.lyrics) { index, line ->
-                                val isCurrent = hasTimedLyrics && index == currentLineIndex
-                                Text(
-                                    text = line.text,
-                                    style = if (isCurrent) {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                                contentPadding = PaddingValues(vertical = 28.dp)
+                            ) {
+                                itemsIndexed(track.lyrics) { index, line ->
+                                    val isCurrent = hasTimedLyrics && index == currentLineIndex
+                                    val isPickedForShare = selectedShareLines.contains(index)
+                                    val annotated = remember(line, isCurrent, effectivePosMs) {
+                                        if (isCurrent && line.words.isNotEmpty()) {
+                                            val activeWordIdx = com.example.service.lyrics.LyricsRepository.getActiveWordIndex(line, effectivePosMs)
+                                            buildAnnotatedString {
+                                                line.words.forEachIndexed { wi, w ->
+                                                    val reached = wi <= activeWordIdx
+                                                    withStyle(
+                                                        SpanStyle(
+                                                            color = if (reached) Color(0xFFF5F5F5) else Color(0xFF8C8C8C),
+                                                            fontWeight = if (reached) FontWeight.Bold else FontWeight.Medium
+                                                        )
+                                                    ) {
+                                                        append(w.text)
+                                                    }
+                                                    if (wi < line.words.lastIndex) append(" ")
+                                                }
+                                            }
+                                        } else null
+                                    }
+
+                                    val lineModifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(
+                                            if (isPickedForShare) {
+                                                Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color(0xFF2D2D2D))
+                                            } else Modifier
+                                        )
+                                        .clickable {
+                                            if (isShareSelecting) {
+                                                if (isPickedForShare) selectedShareLines.remove(index)
+                                                else if (selectedShareLines.size < 4) selectedShareLines.add(index)
+                                            } else if (line.timeMs >= 0L) {
+                                                onSeekTo((line.timeMs - offsetMs).coerceAtLeast(0L))
+                                            }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+
+                                    val style = if (isCurrent) {
                                         FlinsTheme.typography.hero.copy(fontWeight = FontWeight.Bold)
                                     } else {
                                         FlinsTheme.typography.titleMedium
-                                    },
-                                    color = if (isCurrent) Color(0xFFF0F0F0) else FlinsTheme.colors.textMuted.copy(alpha = 0.6f),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (line.timeMs >= 0L) {
-                                                onSeekTo(line.timeMs)
-                                            }
-                                        }
-                                        .padding(horizontal = 8.dp),
-                                    textAlign = TextAlign.Start
+                                    }
+
+                                    if (annotated != null) {
+                                        Text(
+                                            text = annotated,
+                                            style = style,
+                                            modifier = lineModifier,
+                                            textAlign = TextAlign.Start
+                                        )
+                                    } else {
+                                        Text(
+                                            text = line.text,
+                                            style = style,
+                                            color = if (isCurrent || isPickedForShare) Color(0xFFF0F0F0) else FlinsTheme.colors.textMuted.copy(alpha = 0.65f),
+                                            modifier = lineModifier,
+                                            textAlign = TextAlign.Start
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Compact Lyrics Controls Bar (Offset, Pin Offline, Edit LRC, Share Card)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "-0.5s",
+                                style = FlinsTheme.typography.metadata,
+                                color = Color(0xFFC0C0C0),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(FlinsTheme.radii.pill))
+                                    .background(Color(0xFF222222))
+                                    .clickable { offsetMs = lyricsRepo.setLyricsOffsetMs(track.id, offsetMs - 500L) }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                            Text(
+                                text = String.format(java.util.Locale.US, "%+.1fs", offsetMs / 1000.0),
+                                style = FlinsTheme.typography.metadata,
+                                color = if (offsetMs != 0L) Color(0xFFF0F0F0) else FlinsTheme.colors.textMuted,
+                                modifier = Modifier.clickable { offsetMs = lyricsRepo.setLyricsOffsetMs(track.id, 0L) }
+                            )
+                            Text(
+                                text = "+0.5s",
+                                style = FlinsTheme.typography.metadata,
+                                color = Color(0xFFC0C0C0),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(FlinsTheme.radii.pill))
+                                    .background(Color(0xFF222222))
+                                    .clickable { offsetMs = lyricsRepo.setLyricsOffsetMs(track.id, offsetMs + 500L) }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    if (isPinnedOffline) {
+                                        lyricsRepo.unpinOfflineLyrics(track.id)
+                                        isPinnedOffline = false
+                                    } else {
+                                        isPinnedOffline = lyricsRepo.pinOfflineLyrics(track.id, track.lyrics)
+                                    }
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isPinnedOffline) Icons.Default.DownloadDone else Icons.Default.Download,
+                                    contentDescription = "Pin lyrics offline",
+                                    tint = if (isPinnedOffline) Color(0xFFF0F0F0) else Color(0xFF888888),
+                                    modifier = Modifier.size(16.dp)
                                 )
+                            }
+                            IconButton(
+                                onClick = { isLrcEditorOpen = true },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "Edit lyrics",
+                                    tint = Color(0xFFC0C0C0),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            if (track.lyrics.isNotEmpty()) {
+                                IconButton(
+                                    onClick = {
+                                        isShareSelecting = !isShareSelecting
+                                        selectedShareLines.clear()
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = "Share lyric card",
+                                        tint = if (isShareSelecting) Color(0xFFF0F0F0) else Color(0xFFC0C0C0),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             } else {
                 // Large Artwork as Primary Visual Anchor (Section 19)
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .padding(vertical = 20.dp),
+                        .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
+                    val artworkSize = minOf(300.dp, maxWidth, maxHeight).coerceAtLeast(96.dp)
                     // Pulsating Harmonic Radial Visualizer Aura
                     FluidAudioVisualizer(
                         isPlaying = isPlaying,
@@ -368,13 +682,14 @@ fun FullPlayerScreen(
                         primaryColorHex = track.paletteColorHex,
                         bpm = track.bpm,
                         initialMode = VisualizerMode.RADIAL_AURA,
-                        modifier = Modifier.size(360.dp)
+                        modifier = Modifier.size((artworkSize + 52.dp).coerceAtMost(maxWidth))
                     )
 
                     val artworkShape = RoundedCornerShape(28.dp)
                     Box(
                         modifier = Modifier
-                            .size(300.dp)
+                            .testTag("player_center_artwork")
+                            .size(artworkSize)
                             .clip(artworkShape)
                             .background(Color(0xFF202020))
                             .border(
@@ -655,7 +970,7 @@ fun FullPlayerScreen(
                         color = FlinsTheme.colors.textSecondary
                     )
                     Text(
-                        text = formatTime(effectiveDurationMs),
+                        text = if (knownDurationMs > 0L) formatTime(knownDurationMs) else "--:--",
                         style = FlinsTheme.typography.metadata,
                         color = FlinsTheme.colors.textMuted
                     )
@@ -763,7 +1078,7 @@ fun FullPlayerScreen(
 
                 Spacer(modifier = Modifier.height(20.dp))
 
-                // Bottom Utilities: Lyrics Toggle and Queue
+                // Bottom Utilities: Lyrics Toggle, Quick DSP/Timer Controls, and Queue
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -776,7 +1091,7 @@ fun FullPlayerScreen(
                             .background(if (isLyricsMode) Color(0xFF454545) else Color(0xFF202020))
                             .border(1.dp, if (isLyricsMode) Color(0xFFBDBDBD) else Color(0xFF383838), RoundedCornerShape(FlinsTheme.radii.pill))
                             .clickable(onClick = onToggleLyricsMode)
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
@@ -785,12 +1100,86 @@ fun FullPlayerScreen(
                                 tint = if (isLyricsMode) Color(0xFFF0F0F0) else FlinsTheme.colors.textSecondary,
                                 modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
                             Text(
                                 text = "Lyrics",
                                 style = FlinsTheme.typography.label,
                                 color = if (isLyricsMode) Color(0xFFF0F0F0) else FlinsTheme.colors.textPrimary
                             )
+                        }
+                    }
+
+                    // Center mini utility strip: Speed, Sleep Timer, EQ, Output
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (onOpenPlaybackSpeed != null) {
+                            Box(
+                                modifier = Modifier
+                                    .testTag("full_player_speed_button")
+                                    .clip(RoundedCornerShape(FlinsTheme.radii.pill))
+                                    .background(if (kotlin.math.abs(playbackSpeed - 1.0f) > 0.01f) Color(0xFF383838) else Color(0xFF1A1A1A))
+                                    .clickable(onClick = onOpenPlaybackSpeed)
+                                    .padding(horizontal = 9.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    text = if (kotlin.math.abs(playbackSpeed - 1.0f) > 0.01f) "%.2gx".format(playbackSpeed) else "1x",
+                                    style = FlinsTheme.typography.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (kotlin.math.abs(playbackSpeed - 1.0f) > 0.01f) Color(0xFFF0F0F0) else FlinsTheme.colors.textSecondary
+                                )
+                            }
+                        }
+                        if (onOpenSleepTimer != null) {
+                            val hasTimer = sleepTimerRemainingSeconds != null || isSleepTimerEndOfSong
+                            Box(
+                                modifier = Modifier
+                                    .testTag("full_player_sleep_timer_button")
+                                    .clip(RoundedCornerShape(FlinsTheme.radii.pill))
+                                    .background(if (hasTimer) Color(0xFF383838) else Color(0xFF1A1A1A))
+                                    .clickable(onClick = onOpenSleepTimer)
+                                    .padding(horizontal = 8.dp, vertical = 7.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.NightsStay,
+                                        contentDescription = "Sleep Timer",
+                                        tint = if (hasTimer) Color(0xFFF0F0F0) else FlinsTheme.colors.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    if (hasTimer) {
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        val txt = if (isSleepTimerEndOfSong) "End" else "${((sleepTimerRemainingSeconds ?: 0) + 59) / 60}m"
+                                        Text(txt, style = FlinsTheme.typography.caption, color = Color(0xFFF0F0F0))
+                                    }
+                                }
+                            }
+                        }
+                        if (onOpenEqualizer != null) {
+                            IconButton(
+                                onClick = onOpenEqualizer,
+                                modifier = Modifier.size(34.dp).testTag("full_player_eq_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = "Equalizer",
+                                    tint = Color(0xFFC0C0C0),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        if (onOpenAudioOutput != null) {
+                            IconButton(
+                                onClick = onOpenAudioOutput,
+                                modifier = Modifier.size(34.dp).testTag("full_player_output_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SpeakerGroup,
+                                    contentDescription = "Audio Output",
+                                    tint = Color(0xFFC0C0C0),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
 
@@ -801,7 +1190,7 @@ fun FullPlayerScreen(
                             .background(Color(0xFF202020))
                             .border(1.dp, Color(0xFF383838), RoundedCornerShape(FlinsTheme.radii.pill))
                             .clickable(onClick = onOpenQueue)
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
@@ -810,7 +1199,7 @@ fun FullPlayerScreen(
                                 tint = Color(0xFFC0C0C0),
                                 modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
                             Text(
                                 text = "Queue",
                                 style = FlinsTheme.typography.label,

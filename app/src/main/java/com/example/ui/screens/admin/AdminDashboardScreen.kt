@@ -83,6 +83,8 @@ import com.example.viewmodel.AdminDashboardViewModel
 fun AdminDashboardScreen(
     viewModel: AdminDashboardViewModel,
     onBack: () -> Unit,
+    showFirstTimeGuideTip: Boolean = false,
+    onDismissGuideTip: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val servers by viewModel.servers.collectAsState()
@@ -306,6 +308,18 @@ fun AdminDashboardScreen(
             }
 
             // Notification / Feedback Banner
+            if (showFirstTimeGuideTip) {
+                item {
+                    com.example.ui.components.ContextualSettingTipBanner(
+                        settingKey = "administration",
+                        title = "Together Servers Console (Admin Only)",
+                        explanation = "Inspect Socket.IO health, add or edit HTTPS/WSS endpoints with SSRF validation, test connectivity, and set the active cluster relay.",
+                        visible = true,
+                        onDismiss = onDismissGuideTip
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
             item {
                 AnimatedVisibility(
                     visible = userMessage != null || errorMessage != null,

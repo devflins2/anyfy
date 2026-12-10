@@ -13,7 +13,29 @@ class PartyRoomService {
   constructor() {
     this.rooms = new Map(); // roomCode -> RoomState
     this.socketToRoom = new Map(); // socketId -> { roomCode, userId }
+    this.expiredRoomCodes = new Map(); // normalizedCode -> { expiredAtMs, reason }
     this.reactionTypes = ['HEART', 'FIRE', 'LAUGH', 'WOW', 'SAD'];
+    this.participantGraceMs = Number(process.env.PARTICIPANT_GRACE_MS) || 180000; // 3 minutes
+    this.hostGraceMs = Number(process.env.HOST_GRACE_MS) || 300000; // 5 minutes
+    this.emptyRoomTtlMs = Number(process.env.EMPTY_ROOM_TTL_MS) || 300000; // 5 minutes
+  }
+
+  configureTimeouts({ participantGraceMs, hostGraceMs, emptyRoomTtlMs } = {}) {
+    if (typeof participantGraceMs === 'number' && participantGraceMs > 0) {
+      this.participantGraceMs = participantGraceMs;
+    }
+    if (typeof hostGraceMs === 'number' && hostGraceMs > 0) {
+      this.hostGraceMs = hostGraceMs;
+    }
+    if (typeof emptyRoomTtlMs === 'number' && emptyRoomTtlMs > 0) {
+      this.emptyRoomTtlMs = emptyRoomTtlMs;
+    }
+  }
+
+  resetDefaultTimeouts() {
+    this.participantGraceMs = Number(process.env.PARTICIPANT_GRACE_MS) || 180000;
+    this.hostGraceMs = Number(process.env.HOST_GRACE_MS) || 300000;
+    this.emptyRoomTtlMs = Number(process.env.EMPTY_ROOM_TTL_MS) || 300000;
   }
 
   normalizeRoomCode(input) {
@@ -28,6 +50,21 @@ class PartyRoomService {
       code = `FM-${code}`;
     }
     return code;
+  }
+
+  isValidRoomCodeFormat(input) {
+    const normalized = this.normalizeRoomCode(input);
+    return /^[A-Z0-9_-]{3,24}$/.test(normalized);
+  }
+
+  markRoomExpired(code, reason = 'This room has expired or ended.') {
+    const normalized = this.normalizeRoomCode(code);
+    if (!normalized) return;
+    this.expiredRoomCodes.set(normalized, { expiredAtMs: Date.now(), reason });
+    if (this.expiredRoomCodes.size > 500) {
+      const oldestKey = this.expiredRoomCodes.keys().next().value;
+      if (oldestKey) this.expiredRoomCodes.delete(oldestKey);
+    }
   }
 
   generateRoomCode() {
@@ -45,8 +82,37 @@ class PartyRoomService {
     return this.rooms.get(normalized) || null;
   }
 
+  lookupRoom(code) {
+    const normalized = this.normalizeRoomCode(code);
+    if (!this.isValidRoomCodeFormat(normalized)) {
+      return { status: 400, errorCode: 'INVALID_CODE', error: 'Invalid room code format. Enter a code like FM-2269.' };
+    }
+    const active = this.rooms.get(normalized);
+    if (active) {
+      return { status: 200, room: active };
+    }
+    const expired = this.expiredRoomCodes.get(normalized);
+    if (expired) {
+      return { status: 410, errorCode: 'ROOM_EXPIRED', error: expired.reason || 'This room has expired or ended.' };
+    }
+    return { status: 404, errorCode: 'ROOM_NOT_FOUND', error: 'Room not found. Check the code and try again.' };
+  }
+
   createRoom({ name, isPublic = true, hostName = 'Host', hostUserId, socketId, customCode = null, description = '', visibility = 'PUBLIC', coverUrl = null, maxParticipants = 20 }) {
-    const code = customCode ? this.normalizeRoomCode(customCode) : this.generateRoomCode();
+    let code;
+    if (customCode) {
+      const normalizedCustom = this.normalizeRoomCode(customCode);
+      if (!this.isValidRoomCodeFormat(normalizedCustom)) {
+        throw new Error('Invalid room code format.');
+      }
+      if (this.rooms.has(normalizedCustom)) {
+        throw new Error(`Room code ${normalizedCustom} is already active.`);
+      }
+      code = normalizedCustom;
+    } else {
+      code = this.generateRoomCode();
+    }
+    this.expiredRoomCodes.delete(code);
     const roomId = `room_${Date.now()}`;
     const myHostId = hostUserId || `host_${Date.now()}`;
 
@@ -94,7 +160,8 @@ class PartyRoomService {
       isHostRecovering: false,
       processedOpIds: new Map(), // opId -> timestampMs (bounded idempotency cache)
       rateLimits: new Map(), // userId -> { chat: [timestamps], reaction: [timestamps] }
-      disconnectTimers: new Map() // userId -> timeoutId
+      disconnectTimers: new Map(), // userId -> timeoutId
+      emptyRoomTimer: null
     };
 
     this.rooms.set(code, newRoom);
@@ -105,14 +172,29 @@ class PartyRoomService {
     return this.toAuthoritativeState(newRoom);
   }
 
-  joinRoom({ code, userId, userName, socketId, isHost = false }) {
-    const room = this.getRoom(code);
+  joinRoom({ code, userId, userName, socketId, isHost = false, isRejoin = false }) {
+    const normalizedCode = this.normalizeRoomCode(code);
+    if (!this.isValidRoomCodeFormat(normalizedCode)) {
+      return { error: 'Invalid room code format. Check the code and try again.', errorCode: 'INVALID_CODE' };
+    }
+    const room = this.rooms.get(normalizedCode) || null;
     if (!room) {
-      return { error: 'Room not found. Check the code and try again.' };
+      const expired = this.expiredRoomCodes.get(normalizedCode);
+      if (expired) {
+        return { error: expired.reason || 'This room has expired or ended.', errorCode: 'ROOM_EXPIRED' };
+      }
+      return { error: 'Room not found. Check the code and try again.', errorCode: 'ROOM_NOT_FOUND' };
     }
 
     const myUserId = (userId && String(userId).trim()) ? String(userId).trim() : (socketId || `user_${Date.now()}`);
-    const myName = userName && userName.trim() ? userName.trim() : `Listener ${room.participants.size + 1}`;
+    const existing = room.participants.get(myUserId);
+    const myName = (userName && userName.trim()) ? userName.trim() : (existing?.name || `Listener ${room.participants.size + 1}`);
+
+    // Cancel pending empty-room sweep whenever someone joins or reconnects
+    if (room.emptyRoomTimer) {
+      clearTimeout(room.emptyRoomTimer);
+      room.emptyRoomTimer = null;
+    }
 
     // Cancel pending disconnect grace timer if reconnecting
     if (room.disconnectTimers && room.disconnectTimers.has(myUserId)) {
@@ -125,11 +207,11 @@ class PartyRoomService {
     if (isActualHost) {
       room.isHostRecovering = false;
     } else {
-      if (room.isLocked) {
-        return { error: 'Room is currently locked by the host.' };
+      if (room.isLocked && !existing) {
+        return { error: 'Room is currently locked by the host.', errorCode: 'ROOM_LOCKED' };
       }
-      if (room.participants.size >= (room.maxParticipants || 20) && !room.participants.has(myUserId)) {
-        return { error: 'Room has reached maximum participant capacity.' };
+      if (room.participants.size >= (room.maxParticipants || 20) && !existing) {
+        return { error: 'Room has reached maximum participant capacity.', errorCode: 'ROOM_FULL' };
       }
     }
 
@@ -144,7 +226,7 @@ class PartyRoomService {
       }
     }
 
-    const existing = room.participants.get(myUserId);
+    const wasAlreadyMember = Boolean(existing);
     const palette = ['#8B5CF6', '#38BDF8', '#EC4899', '#10B981', '#F59E0B', '#6366F1'];
     const avatarColorHex = existing?.avatarColorHex || (isActualHost
       ? '#00F0FF'
@@ -165,14 +247,70 @@ class PartyRoomService {
       isConnected: true,
       status: 'ONLINE',
       socketId,
-      lastSeenMs: Date.now()
+      lastSeenMs: Date.now(),
+      disconnectedAtMs: null
     });
 
     if (socketId) {
       this.socketToRoom.set(socketId, { roomCode: room.code, userId: myUserId });
     }
 
-    return { success: true, room: this.toAuthoritativeState(room), participant: room.participants.get(myUserId) };
+    return {
+      success: true,
+      isReconnect: wasAlreadyMember || Boolean(isRejoin && existing),
+      room: this.toAuthoritativeState(room),
+      participant: room.participants.get(myUserId)
+    };
+  }
+
+  rejoinRoom({ code, userId, userName, socketId }) {
+    return this.joinRoom({ code, userId, userName, socketId, isRejoin: true });
+  }
+
+  touchHeartbeat({ code, userId, socketId }) {
+    let targetCode = code ? this.normalizeRoomCode(code) : '';
+    let targetUserId = userId;
+    if ((!targetCode || !targetUserId) && socketId) {
+      const mapping = this.socketToRoom.get(socketId);
+      if (mapping) {
+        if (!targetCode) targetCode = mapping.roomCode;
+        if (!targetUserId) targetUserId = mapping.userId;
+      }
+    }
+    const room = this.getRoom(targetCode);
+    if (!room) return null;
+
+    const participant = room.participants.get(targetUserId);
+    if (!participant) return null;
+
+    if (room.emptyRoomTimer) {
+      clearTimeout(room.emptyRoomTimer);
+      room.emptyRoomTimer = null;
+    }
+
+    if (room.disconnectTimers && room.disconnectTimers.has(targetUserId)) {
+      clearTimeout(room.disconnectTimers.get(targetUserId));
+      room.disconnectTimers.delete(targetUserId);
+    }
+
+    if (socketId && participant.socketId && participant.socketId !== socketId) {
+      this.socketToRoom.delete(participant.socketId);
+    }
+    if (socketId) {
+      participant.socketId = socketId;
+      this.socketToRoom.set(socketId, { roomCode: room.code, userId: targetUserId });
+    }
+
+    participant.status = 'ONLINE';
+    participant.isConnected = true;
+    participant.lastSeenMs = Date.now();
+    participant.disconnectedAtMs = null;
+
+    if (participant.id === room.hostId) {
+      room.isHostRecovering = false;
+    }
+
+    return { roomCode: room.code, userId: targetUserId, room: this.toAuthoritativeState(room) };
   }
 
   leaveRoom({ code, userId, socketId }) {
@@ -226,14 +364,17 @@ class PartyRoomService {
       room.isHostRecovering = true;
     }
 
-    // If room is completely empty, clean up after 60s
+    // If room is completely empty, schedule cleanup after configurable TTL (cancellable on rejoin)
     if (room.participants.size === 0) {
-      const cleanupTimer = setTimeout(() => {
+      if (room.emptyRoomTimer) clearTimeout(room.emptyRoomTimer);
+      room.emptyRoomTimer = setTimeout(() => {
+        room.emptyRoomTimer = null;
         if (room.participants.size === 0) {
           this.rooms.delete(room.code);
+          this.markRoomExpired(room.code, 'This room expired after all listeners left.');
         }
-      }, 60000);
-      if (cleanupTimer.unref) cleanupTimer.unref();
+      }, this.emptyRoomTtlMs);
+      if (room.emptyRoomTimer.unref) room.emptyRoomTimer.unref();
     }
 
     return { room: this.toAuthoritativeState(room), remainingCount: room.participants.size, isHost, code: room.code, userId: targetUserId };
@@ -255,6 +396,11 @@ class PartyRoomService {
       return { error: 'Permission denied. Only the host can end the party for everyone.' };
     }
 
+    if (room.emptyRoomTimer) {
+      clearTimeout(room.emptyRoomTimer);
+      room.emptyRoomTimer = null;
+    }
+
     // Cancel all disconnect timers
     if (room.disconnectTimers) {
       for (const timer of room.disconnectTimers.values()) {
@@ -272,6 +418,7 @@ class PartyRoomService {
 
     // Authoritative room deletion
     this.rooms.delete(room.code);
+    this.markRoomExpired(room.code, 'The host has ended this room session.');
 
     return {
       success: true,
@@ -299,28 +446,41 @@ class PartyRoomService {
     participant.status = 'DISCONNECTED';
     participant.isConnected = false;
     participant.lastSeenMs = Date.now();
+    participant.disconnectedAtMs = Date.now();
 
     const isHost = (participant.id === room.hostId);
     if (isHost) {
       room.isHostRecovering = true;
     }
 
-    // Set a 30s grace period for reconnection
+    // Replace any existing timer for this user cleanly
+    if (room.disconnectTimers.has(participant.id)) {
+      clearTimeout(room.disconnectTimers.get(participant.id));
+    }
+
+    const graceMs = isHost ? this.hostGraceMs : this.participantGraceMs;
     const timer = setTimeout(() => {
       room.disconnectTimers.delete(participant.id);
-      if (participant.status === 'DISCONNECTED') {
+      if (participant.status === 'DISCONNECTED' && participant.socketId === socketId) {
         room.participants.delete(participant.id);
         if (typeof onGraceExpired === 'function') {
           onGraceExpired({
             roomCode: room.code,
             userId: participant.id,
             isHost,
+            graceMs,
             room: this.toAuthoritativeState(room),
             remainingCount: room.participants.size
           });
         }
+        // Only delete the room after grace if it was the host expiring and no active members remain,
+        // or schedule empty cleanup if everyone left
+        if (room.participants.size === 0 && isHost) {
+          this.rooms.delete(room.code);
+          this.markRoomExpired(room.code, 'This room expired after the host disconnected.');
+        }
       }
-    }, 30000);
+    }, graceMs);
     if (timer.unref) timer.unref();
 
     room.disconnectTimers.set(participant.id, timer);
@@ -329,6 +489,7 @@ class PartyRoomService {
       roomCode: room.code,
       userId: participant.id,
       isHost,
+      graceMs,
       state: this.toAuthoritativeState(room)
     };
   }

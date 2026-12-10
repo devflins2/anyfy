@@ -43,7 +43,7 @@ fun MusicTrackDto.toUiItem(): MusicSearchUiItem {
         album = collectionName ?: "Single",
         artworkUrl = highResArtwork,
         durationFormatted = formattedTime,
-        durationSeconds = totalSeconds.coerceAtLeast(30),
+        durationSeconds = totalSeconds,
         audioPreviewUrl = previewUrl,
         genre = primaryGenreName ?: "Music",
         releaseYear = year,

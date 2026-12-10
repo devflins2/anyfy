@@ -34,8 +34,8 @@ function initPartySocket(io) {
     socket.on('room:create', handleCreateRoom);
     socket.on('create_room', handleCreateRoom);
 
-    // 2. Room Joining
-    const handleJoinRoom = (data, callback) => {
+    // 2. Room Joining & Rejoining
+    const handleJoinOrRejoin = (isExplicitRejoin) => (data, callback) => {
       try {
         const payload = data || {};
         const rawCode = payload.code || payload.roomId || '';
@@ -44,43 +44,64 @@ function initPartySocket(io) {
         const userName = payload.userName || payload.participantName || 'Listener';
         const isHost = Boolean(payload.isHost);
 
-        const result = partyRoomService.joinRoom({
-          code,
-          userId,
-          userName,
-          socketId: socket.id,
-          isHost
-        });
+        const result = isExplicitRejoin
+          ? partyRoomService.rejoinRoom({ code, userId, userName, socketId: socket.id })
+          : partyRoomService.joinRoom({ code, userId, userName, socketId: socket.id, isHost });
 
         if (result.error) {
-          socket.emit('room:error', { message: result.error });
-          socket.emit('error', { message: result.error });
-          if (typeof callback === 'function') callback({ success: false, error: result.error });
+          console.warn(`[TOGETHER_SERVER] join_rejected code=${code} userId=${userId} reason=${result.error}`);
+          socket.emit('room:error', { message: result.error, code, errorCode: result.errorCode || 'JOIN_FAILED' });
+          socket.emit('error', { message: result.error, code, errorCode: result.errorCode || 'JOIN_FAILED' });
+          if (typeof callback === 'function') {
+            callback({ success: false, error: result.error, errorCode: result.errorCode || 'JOIN_FAILED' });
+          }
           return;
         }
 
         const roomCode = result.room.code;
         socket.join(roomCode);
-        // Authoritative state to joiner
+        // Authoritative state to joiner/rejoiner
         socket.emit('room:state', result.room);
         socket.emit('room_state', result.room);
 
-        // Notify other room participants
-        socket.to(roomCode).emit('room:member-joined', {
-          userId,
-          name: userName,
-          participant: result.participant
-        });
-        socket.to(roomCode).emit('room:state', result.room);
+        if (result.isReconnect) {
+          console.info(`[TOGETHER_SERVER] membership_restored code=${roomCode} userId=${userId} isHost=${result.participant?.isHost}`);
+          socket.to(roomCode).emit('room:member-status', {
+            userId,
+            status: 'ONLINE',
+            isHost: Boolean(result.participant?.isHost),
+            reconnected: true
+          });
+          socket.to(roomCode).emit('room:state', result.room);
+        } else {
+          console.info(`[TOGETHER_SERVER] join_accepted code=${roomCode} userId=${userId} name=${userName}`);
+          socket.to(roomCode).emit('room:member-joined', {
+            userId,
+            name: userName,
+            participant: result.participant
+          });
+          socket.to(roomCode).emit('room:state', result.room);
+        }
 
-        if (typeof callback === 'function') callback({ success: true, room: result.room, participant: result.participant });
+        if (typeof callback === 'function') {
+          callback({
+            success: true,
+            isReconnect: Boolean(result.isReconnect),
+            room: result.room,
+            participant: result.participant
+          });
+        }
       } catch (err) {
         socket.emit('room:error', { message: err.message });
         if (typeof callback === 'function') callback({ success: false, error: err.message });
       }
     };
+    const handleJoinRoom = handleJoinOrRejoin(false);
+    const handleRejoinRoom = handleJoinOrRejoin(true);
     socket.on('room:join', handleJoinRoom);
     socket.on('join_room', handleJoinRoom);
+    socket.on('room:rejoin', handleRejoinRoom);
+    socket.on('rejoin_room', handleRejoinRoom);
 
     // 3. Room Departure
     const handleLeaveRoom = (data, callback) => {
@@ -154,7 +175,9 @@ function initPartySocket(io) {
           code,
           userId,
           trackId: payload.trackId || payload.currentTrackId,
-          position: payload.position !== undefined ? payload.position : payload.playbackPositionMs,
+          position: payload.position !== undefined
+            ? payload.position
+            : (payload.positionMs !== undefined ? payload.positionMs : payload.playbackPositionMs),
           isPlaying: payload.isPlaying !== undefined ? payload.isPlaying : payload.playing,
           action: payload.action || 'sync',
           timestamp: payload.timestamp,
@@ -334,7 +357,9 @@ function initPartySocket(io) {
           trackId: payload.trackId || (payload.track ? payload.track.id : null),
           opId: payload.opId,
           track: payload.track,
-          position: payload.position !== undefined ? payload.position : payload.playbackPositionMs,
+          position: payload.position !== undefined
+            ? payload.position
+            : (payload.positionMs !== undefined ? payload.positionMs : payload.playbackPositionMs),
           socketId: socket.id
         });
 
@@ -517,7 +542,7 @@ function initPartySocket(io) {
       }
     });
 
-    // 9b. Heartbeat: keep member presence alive and reset any disconnect grace timer
+    // 9b. Heartbeat: keep member presence alive, re-bind socket mapping, and reset any disconnect grace timer
     socket.on('room:heartbeat', (data) => {
       try {
         const payload = data || {};
@@ -525,20 +550,23 @@ function initPartySocket(io) {
         const code = partyRoomService.normalizeRoomCode(rawCode);
         const userId = payload.userId || socket.id;
 
-        const room = partyRoomService.getRoom(code);
-        if (!room) return;
-
-        // Cancel any pending removal timer for this user
-        if (room.disconnectTimers && room.disconnectTimers.has(userId)) {
-          clearTimeout(room.disconnectTimers.get(userId));
-          room.disconnectTimers.delete(userId);
+        const touched = partyRoomService.touchHeartbeat({ code, userId, socketId: socket.id });
+        if (!touched) {
+          socket.emit('room:heartbeat:ack', { ok: false, expired: true, serverTimestamp: Date.now() });
+          return;
         }
 
-        // Update the participant's lastSeenMs and restore ONLINE status
-        partyRoomService.updateMemberStatus({ code, userId, status: 'ONLINE' });
+        if (touched.roomCode && !socket.rooms.has(touched.roomCode)) {
+          socket.join(touched.roomCode);
+        }
 
         // ACK to sender
-        socket.emit('room:heartbeat:ack', { ok: true, serverTimestamp: Date.now() });
+        socket.emit('room:heartbeat:ack', {
+          ok: true,
+          code: touched.roomCode,
+          userId: touched.userId,
+          serverTimestamp: Date.now()
+        });
       } catch (err) {
         console.error('Error handling room:heartbeat:', err);
       }
@@ -830,18 +858,20 @@ function initPartySocket(io) {
     });
 
     // 10. Disconnect
-    socket.on('disconnect', () => {
+    socket.on('disconnect', (reason) => {
       try {
-        const info = partyRoomService.handleDisconnect(socket.id, ({ roomCode, userId, isHost, room, remainingCount }) => {
+        console.info(`[TOGETHER_SERVER] socket_disconnect socketId=${socket.id} reason=${reason || 'unknown'}`);
+        const info = partyRoomService.handleDisconnect(socket.id, ({ roomCode, userId, isHost, graceMs, room, remainingCount }) => {
+          console.info(`[TOGETHER_SERVER] session_expired room=${roomCode} userId=${userId} isHost=${isHost} graceMs=${graceMs} remaining=${remainingCount}`);
           // Grace period expired: member permanently removed from room
-          io.in(roomCode).emit('room:member-left', { userId, remainingCount, permanent: true });
+          io.in(roomCode).emit('room:member-left', { userId, remainingCount, permanent: true, reason: 'session_expired' });
           io.in(roomCode).emit('room:state', room);
 
           if (isHost) {
-            // Host never recovered after grace period -> end party session
+            // Host never recovered after full grace period -> end party session
             io.in(roomCode).emit('room:ended', {
               code: roomCode,
-              reason: 'Host connection lost permanently. Party session ended.'
+              reason: 'Host connection expired after grace period. Party session ended.'
             });
             if (io.in(roomCode).socketsLeave) {
               io.in(roomCode).socketsLeave(roomCode);

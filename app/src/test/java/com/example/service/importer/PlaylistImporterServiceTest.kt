@@ -27,6 +27,7 @@ class PlaylistImporterServiceTest {
     @Before
     fun setup() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        com.example.service.integrations.ytmusic.YtAccountManager.getInstance(context).clearAccounts()
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
         repository = MusicRepository(db.musicDao())
         service = PlaylistImportService(repository)

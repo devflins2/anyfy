@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
@@ -32,6 +34,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.FlinsCyan
 import com.example.ui.theme.FlinsTheme
@@ -42,7 +45,8 @@ fun SearchBar(
     onQueryChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     placeholder: String = "Search music...",
-    onClear: () -> Unit = { onQueryChange("") }
+    onClear: () -> Unit = { onQueryChange("") },
+    onSearchSubmit: ((String) -> Unit)? = null
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val borderColor by animateColorAsState(
@@ -96,7 +100,11 @@ fun SearchBar(
                         .onFocusChanged { isFocused = it.isFocused },
                     textStyle = FlinsTheme.typography.body.copy(color = FlinsTheme.colors.textPrimary),
                     cursorBrush = SolidColor(Color(0xFFBDBDBD)),
-                    singleLine = true
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = { onSearchSubmit?.invoke(query) }
+                    )
                 )
             }
             if (query.isNotEmpty()) {

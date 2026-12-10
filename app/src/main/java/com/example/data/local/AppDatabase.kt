@@ -8,9 +8,11 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.local.dao.MusicDao
 import com.example.data.local.entity.LikedTrackEntity
+import com.example.data.local.entity.PlaybackEventEntity
 import com.example.data.local.entity.PlaylistEntity
 import com.example.data.local.entity.PlaylistTrackEntity
 import com.example.data.local.entity.RecentlyPlayedEntity
+import com.example.data.local.entity.SearchHistoryEntity
 import com.example.data.local.entity.TrackMetadataEntity
 import com.example.data.local.entity.UserEntity
 
@@ -21,9 +23,11 @@ import com.example.data.local.entity.UserEntity
         PlaylistEntity::class,
         PlaylistTrackEntity::class,
         RecentlyPlayedEntity::class,
-        TrackMetadataEntity::class
+        TrackMetadataEntity::class,
+        PlaybackEventEntity::class,
+        SearchHistoryEntity::class
     ],
-    version = 6,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -117,6 +121,78 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Add playlist_tracks.setVideoId for YouTube Music remote playlist reordering
+                db.execSQL("ALTER TABLE `playlist_tracks` ADD COLUMN `setVideoId` TEXT NOT NULL DEFAULT ''")
+                // Create playback_events table for real on-device Analytics, Monthly Recap & Yearly Wrapped
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `playback_events` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `videoId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `artistId` TEXT NOT NULL,
+                        `album` TEXT NOT NULL,
+                        `albumId` TEXT NOT NULL,
+                        `artwork` TEXT NOT NULL,
+                        `releaseYear` TEXT NOT NULL,
+                        `startedAtMs` INTEGER NOT NULL,
+                        `listenedMs` INTEGER NOT NULL,
+                        `completed` INTEGER NOT NULL,
+                        `userId` TEXT NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_events_userId_startedAtMs` ON `playback_events` (`userId`, `startedAtMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_events_videoId` ON `playback_events` (`videoId`)")
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `playlists` ADD COLUMN `ownerName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `playlists` ADD COLUMN `sourceType` TEXT NOT NULL DEFAULT 'USER_OWNED'")
+                db.execSQL("ALTER TABLE `playlists` ADD COLUMN `isEditable` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `playlists` ADD COLUMN `isSavedInLibrary` INTEGER NOT NULL DEFAULT 1")
+
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `playlist_tracks_new` (
+                        `rowId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `playlistId` TEXT NOT NULL,
+                        `trackId` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `position` INTEGER NOT NULL DEFAULT 0,
+                        `setVideoId` TEXT NOT NULL DEFAULT ''
+                    )
+                """.trimIndent())
+                db.execSQL("""
+                    INSERT INTO `playlist_tracks_new` (`playlistId`, `trackId`, `userId`, `position`, `setVideoId`)
+                    SELECT `playlistId`, `trackId`, `userId`, `position`, `setVideoId` FROM `playlist_tracks`
+                """.trimIndent())
+                db.execSQL("DROP TABLE `playlist_tracks`")
+                db.execSQL("ALTER TABLE `playlist_tracks_new` RENAME TO `playlist_tracks`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_userId` ON `playlist_tracks` (`userId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_playlistId` ON `playlist_tracks` (`playlistId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_playlistId_trackId` ON `playlist_tracks` (`playlistId`, `trackId`)")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `search_history` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `query` TEXT NOT NULL,
+                        `category` TEXT NOT NULL DEFAULT 'All',
+                        `searchedAtMs` INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_search_history_userId_searchedAtMs` ON `search_history` (`userId`, `searchedAtMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_search_history_userId_query` ON `search_history` (`userId`, `query`)")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -124,7 +200,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "flinsmusic_database"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                     .fallbackToDestructiveMigration(true)
                     .build()
                 INSTANCE = instance

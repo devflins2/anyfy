@@ -50,6 +50,13 @@ class MusicSearchEngine(
 
         val normalizedQuery = TrackNormalizer.stripAccents(cleanQuery.lowercase())
 
+        // 0. Direct YouTube / YouTube Music link resolution (tracks, videos, albums, artists, playlists)
+        YouTubeUrlParser.parse(cleanQuery)?.let { parsedLink ->
+            resolveYouTubeLink(parsedLink, cleanQuery, category)?.let { resolved ->
+                return@withContext resolved
+            }
+        }
+
         // 1. If a specific filtered category is requested (Songs, Albums, Artists, Playlists),
         // query InnerTube with the genuine category search filter parameters
         if (category != com.example.model.SearchCategory.ALL) {
@@ -78,6 +85,24 @@ class MusicSearchEngine(
                         UnifiedSearchResult(
                             query = cleanQuery,
                             tracks = scoredTracks,
+                            continuationToken = ytResult?.continuationToken,
+                            category = category,
+                            isFromCache = false
+                        )
+                    }
+                    com.example.model.SearchCategory.VIDEOS -> {
+                        val ytResult = try {
+                            withTimeoutOrNull(10000L) {
+                                ytMusicService.searchWithFilter(cleanQuery, com.example.model.SearchCategory.VIDEOS).getOrNull()
+                            }
+                        } catch (_: Exception) { null }
+                        val remoteVideos = ytResult?.tracks?.map { it.toTrack() }?.distinctBy { it.id } ?: emptyList()
+                        if (remoteVideos.isNotEmpty()) {
+                            musicRepository.registerTracks(remoteVideos)
+                        }
+                        UnifiedSearchResult(
+                            query = cleanQuery,
+                            tracks = remoteVideos,
                             continuationToken = ytResult?.continuationToken,
                             category = category,
                             isFromCache = false
@@ -298,6 +323,78 @@ class MusicSearchEngine(
             )
         } catch (_: Exception) {
             UnifiedSearchResult()
+        }
+    }
+
+    private suspend fun resolveYouTubeLink(
+        parsed: ParsedYouTubeLink,
+        rawQuery: String,
+        category: com.example.model.SearchCategory
+    ): UnifiedSearchResult? {
+        return try {
+            withTimeoutOrNull(10000L) {
+                when (parsed) {
+                    is ParsedYouTubeLink.Video -> {
+                        val resolved = ytMusicService.resolveVideoInfo(parsed.rawId).getOrNull()?.toTrack()
+                        val radioTracks = ytMusicService.getRadioTracks(parsed.rawId).getOrNull()?.map { it.toTrack() } ?: emptyList()
+                        val tracks = (listOfNotNull(resolved) + radioTracks).distinctBy { it.id }
+                        if (tracks.isNotEmpty()) {
+                            musicRepository.registerTracks(tracks)
+                            UnifiedSearchResult(
+                                query = rawQuery,
+                                tracks = tracks,
+                                category = category,
+                                directMatchLabel = "Direct Track Link"
+                            )
+                        } else null
+                    }
+                    is ParsedYouTubeLink.Playlist -> {
+                        val ytPl = ytMusicService.getPlaylist(parsed.playlistId).getOrNull()
+                        if (ytPl != null) {
+                            val tracks = ytPl.tracks.map { it.toTrack() }
+                            if (tracks.isNotEmpty()) musicRepository.registerTracks(tracks)
+                            UnifiedSearchResult(
+                                query = rawQuery,
+                                tracks = tracks,
+                                playlists = listOf(ytPl.toPlaylist()),
+                                category = category,
+                                directMatchLabel = "Direct Playlist Link"
+                            )
+                        } else null
+                    }
+                    is ParsedYouTubeLink.Album -> {
+                        val ytAlb = ytMusicService.getAlbum(parsed.browseId).getOrNull()
+                        if (ytAlb != null) {
+                            val tracks = ytAlb.tracks.map { it.toTrack() }
+                            if (tracks.isNotEmpty()) musicRepository.registerTracks(tracks)
+                            UnifiedSearchResult(
+                                query = rawQuery,
+                                tracks = tracks,
+                                albums = listOf(ytAlb.toAlbum()),
+                                category = category,
+                                directMatchLabel = "Direct Album Link"
+                            )
+                        } else null
+                    }
+                    is ParsedYouTubeLink.Artist -> {
+                        val ytArt = ytMusicService.getArtist(parsed.browseId).getOrNull()
+                        if (ytArt != null) {
+                            val tracks = ytArt.topTracks.map { it.toTrack() }
+                            if (tracks.isNotEmpty()) musicRepository.registerTracks(tracks)
+                            UnifiedSearchResult(
+                                query = rawQuery,
+                                tracks = tracks,
+                                artists = listOf(ytArt.toArtist()),
+                                albums = ytArt.albums.map { it.toAlbum() },
+                                category = category,
+                                directMatchLabel = "Direct Artist Link"
+                            )
+                        } else null
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

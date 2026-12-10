@@ -134,7 +134,7 @@ class RoomMigrationTest {
 
         // 2. Open via Room database at Version 6 with MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, and MIGRATION_5_6
         val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, "test_migration_v2_to_v3.db")
-            .addMigrations(AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6)
+            .addMigrations(AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
             .build()
 
         val dao = roomDb.musicDao()
@@ -485,7 +485,7 @@ class RoomMigrationTest {
 
         // 2. Open via Room database at Version 6 with MIGRATION_3_4, MIGRATION_4_5, and MIGRATION_5_6
         val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, "test_migration_v3_to_v4.db")
-            .addMigrations(AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6)
+            .addMigrations(AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
             .build()
 
         val dao = roomDb.musicDao()
@@ -689,7 +689,7 @@ class RoomMigrationTest {
 
         // 2. Open via Room database at Version 6 applying MIGRATION_4_5 and MIGRATION_5_6
         val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, "test_migration_v4_to_v5.db")
-            .addMigrations(AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6)
+            .addMigrations(AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
             .build()
 
         val dao = roomDb.musicDao()
@@ -804,7 +804,7 @@ class RoomMigrationTest {
 
         // 2. Open via Room database at Version 6 applying MIGRATION_5_6
         val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, "test_migration_v5_to_v6.db")
-            .addMigrations(AppDatabase.MIGRATION_5_6)
+            .addMigrations(AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
             .build()
 
         val dao = roomDb.musicDao()
@@ -819,6 +819,155 @@ class RoomMigrationTest {
         dao.insertTrackMetadata(updatedTrack)
         val queried = dao.getTrackMetadataById("yt_Vug4YLiIsaU")
         assertEquals("https://example.com/banner.jpg", queried?.bannerArtwork)
+
+        roomDb.close()
+        dbFile.delete()
+    }
+
+    @Test
+    fun migration_fromVersion6To7_addsSetVideoIdAndPlaybackEventsWithoutDataLoss() = runTest {
+        val dbFile = context.getDatabasePath("test_migration_v6_to_v7.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name("test_migration_v6_to_v7.db")
+            .callback(object : SupportSQLiteOpenHelper.Callback(6) {
+                override fun onCreate(db: SupportSQLiteDatabase) {
+                    db.execSQL("""
+                        CREATE TABLE IF NOT EXISTS `user_profile` (
+                            `id` TEXT NOT NULL, `name` TEXT NOT NULL, `visualQuality` TEXT NOT NULL, `themeMode` TEXT NOT NULL, PRIMARY KEY(`id`)
+                        )
+                    """.trimIndent())
+                    db.execSQL("""
+                        CREATE TABLE IF NOT EXISTS `liked_tracks` (
+                            `userId` TEXT NOT NULL, `trackId` TEXT NOT NULL, `likedAt` INTEGER NOT NULL, PRIMARY KEY(`userId`, `trackId`)
+                        )
+                    """.trimIndent())
+                    db.execSQL("""
+                        CREATE TABLE IF NOT EXISTS `playlists` (
+                            `id` TEXT NOT NULL, `userId` TEXT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL,
+                            `artwork` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`)
+                        )
+                    """.trimIndent())
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlists_userId` ON `playlists` (`userId`)")
+                    db.execSQL("""
+                        CREATE TABLE IF NOT EXISTS `playlist_tracks` (
+                            `playlistId` TEXT NOT NULL, `trackId` TEXT NOT NULL, `userId` TEXT NOT NULL,
+                            `position` INTEGER NOT NULL, PRIMARY KEY(`playlistId`, `trackId`)
+                        )
+                    """.trimIndent())
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_userId` ON `playlist_tracks` (`userId`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_playlistId` ON `playlist_tracks` (`playlistId`)")
+                    db.execSQL("""
+                        CREATE TABLE IF NOT EXISTS `recently_played` (
+                            `userId` TEXT NOT NULL, `trackId` TEXT NOT NULL, `playedAt` INTEGER NOT NULL, PRIMARY KEY(`userId`, `trackId`)
+                        )
+                    """.trimIndent())
+                    db.execSQL("""
+                        CREATE TABLE IF NOT EXISTS `track_metadata` (
+                            `id` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `artistId` TEXT NOT NULL,
+                            `album` TEXT NOT NULL, `albumId` TEXT NOT NULL, `artwork` TEXT NOT NULL, `bannerArtwork` TEXT NOT NULL,
+                            `durationSeconds` INTEGER NOT NULL, `audioUrl` TEXT, `genre` TEXT NOT NULL, `bpm` INTEGER NOT NULL,
+                            `energy` REAL NOT NULL, `mood` TEXT NOT NULL, `paletteColorHex` TEXT NOT NULL, `cachedAt` INTEGER NOT NULL,
+                            PRIMARY KEY(`id`)
+                        )
+                    """.trimIndent())
+                }
+                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+            })
+            .build()
+
+        val v6Db = FrameworkSQLiteOpenHelperFactory().create(config).writableDatabase
+        v6Db.execSQL("INSERT INTO playlists (id, userId, name, description, artwork, createdAt) VALUES ('PL123', 'u1', 'Roadtrip', 'Favs', '', 1000)")
+        v6Db.execSQL("INSERT INTO playlist_tracks (playlistId, trackId, userId, position) VALUES ('PL123', 'yt_abc123def45', 'u1', 0)")
+        v6Db.close()
+
+        val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, "test_migration_v6_to_v7.db")
+            .addMigrations(AppDatabase.MIGRATION_6_7, AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
+            .build()
+
+        val dao = roomDb.musicDao()
+        val entries = dao.getPlaylistTrackEntities("PL123", "u1")
+        assertEquals(1, entries.size)
+        assertEquals("", entries[0].setVideoId)
+
+        dao.updatePlaylistTrackSetVideoId("PL123", "yt_abc123def45", "set_vid_99", "u1")
+        val updatedEntries = dao.getPlaylistTrackEntities("PL123", "u1")
+        assertEquals("set_vid_99", updatedEntries[0].setVideoId)
+
+        val evtId = dao.insertPlaybackEvent(
+            com.example.data.local.entity.PlaybackEventEntity(
+                videoId = "yt_abc123def45",
+                title = "Road Song",
+                artist = "Artist",
+                startedAtMs = 50000L,
+                listenedMs = 120000L,
+                completed = true,
+                userId = "u1"
+            )
+        )
+        assertTrue(evtId > 0)
+        val events = dao.getAllPlaybackEvents("u1")
+        assertEquals(1, events.size)
+        assertEquals(120000L, events[0].listenedMs)
+
+        roomDb.close()
+        dbFile.delete()
+    }
+
+    @Test
+    fun migration_fromVersion7To8_preservesPlaylistsAndSupportsDuplicatePlaylistTracks() = runTest {
+        val dbFile = context.getDatabasePath("test_migration_v7_to_v8.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name("test_migration_v7_to_v8.db")
+            .callback(object : SupportSQLiteOpenHelper.Callback(7) {
+                override fun onCreate(db: SupportSQLiteDatabase) {
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `user_profile` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `visualQuality` TEXT NOT NULL, `themeMode` TEXT NOT NULL, PRIMARY KEY(`id`))")
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `liked_tracks` (`userId` TEXT NOT NULL, `trackId` TEXT NOT NULL, `likedAt` INTEGER NOT NULL, PRIMARY KEY(`userId`, `trackId`))")
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `playlists` (`id` TEXT NOT NULL, `userId` TEXT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL, `artwork` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlists_userId` ON `playlists` (`userId`)")
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `playlist_tracks` (`playlistId` TEXT NOT NULL, `trackId` TEXT NOT NULL, `userId` TEXT NOT NULL, `position` INTEGER NOT NULL, `setVideoId` TEXT NOT NULL DEFAULT '', PRIMARY KEY(`playlistId`, `trackId`))")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_userId` ON `playlist_tracks` (`userId`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_playlist_tracks_playlistId` ON `playlist_tracks` (`playlistId`)")
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `recently_played` (`userId` TEXT NOT NULL, `trackId` TEXT NOT NULL, `playedAt` INTEGER NOT NULL, PRIMARY KEY(`userId`, `trackId`))")
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `track_metadata` (`id` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `artistId` TEXT NOT NULL, `album` TEXT NOT NULL, `albumId` TEXT NOT NULL, `artwork` TEXT NOT NULL, `bannerArtwork` TEXT NOT NULL, `durationSeconds` INTEGER NOT NULL, `audioUrl` TEXT, `genre` TEXT NOT NULL, `bpm` INTEGER NOT NULL, `energy` REAL NOT NULL, `mood` TEXT NOT NULL, `paletteColorHex` TEXT NOT NULL, `cachedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))")
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `playback_events` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `videoId` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `artistId` TEXT NOT NULL, `album` TEXT NOT NULL, `albumId` TEXT NOT NULL, `artwork` TEXT NOT NULL, `releaseYear` TEXT NOT NULL, `startedAtMs` INTEGER NOT NULL, `listenedMs` INTEGER NOT NULL, `completed` INTEGER NOT NULL, `userId` TEXT NOT NULL)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_events_userId_startedAtMs` ON `playback_events` (`userId`, `startedAtMs`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_events_videoId` ON `playback_events` (`videoId`)")
+                }
+                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+            })
+            .build()
+
+        val v7Db = FrameworkSQLiteOpenHelperFactory().create(config).writableDatabase
+        v7Db.execSQL("INSERT INTO playlists (id, userId, name, description, artwork, createdAt) VALUES ('PL_OWNED', 'u1', 'Late Night Drive', 'Cruising', '', 2000)")
+        v7Db.execSQL("INSERT INTO playlist_tracks (playlistId, trackId, userId, position, setVideoId) VALUES ('PL_OWNED', 'yt_song_1', 'u1', 0, 'SET_A')")
+        v7Db.close()
+
+        val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, "test_migration_v7_to_v8.db")
+            .addMigrations(AppDatabase.MIGRATION_7_8, AppDatabase.MIGRATION_8_9)
+            .build()
+
+        val dao = roomDb.musicDao()
+        val migratedPlaylist = dao.getPlaylistById("PL_OWNED", "u1")
+        assertNotNull(migratedPlaylist)
+        assertEquals("Late Night Drive", migratedPlaylist?.name)
+        assertTrue(migratedPlaylist?.isSavedInLibrary == true)
+        assertTrue(migratedPlaylist?.isEditable == true)
+
+        // Supports inserting a duplicate video with a different setVideoId cleanly
+        dao.insertPlaylistTrack(PlaylistTrackEntity("PL_OWNED", "yt_song_1", "u1", 1, setVideoId = "SET_B"))
+        val allEntries = dao.getPlaylistTrackEntities("PL_OWNED", "u1")
+        assertEquals(2, allEntries.size)
+        assertEquals("SET_A", allEntries[0].setVideoId)
+        assertEquals("SET_B", allEntries[1].setVideoId)
+
+        dao.removeTrackBySetVideoId("PL_OWNED", "SET_A", "u1")
+        val remaining = dao.getPlaylistTrackEntities("PL_OWNED", "u1")
+        assertEquals(1, remaining.size)
+        assertEquals("SET_B", remaining[0].setVideoId)
 
         roomDb.close()
         dbFile.delete()

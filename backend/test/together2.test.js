@@ -21,6 +21,14 @@ test.before((t, done) => {
 });
 
 test.after((t, done) => {
+  for (const [code, r] of partyRoomService.rooms.entries()) {
+    if (r.emptyRoomTimer) clearTimeout(r.emptyRoomTimer);
+    if (r.disconnectTimers) {
+      for (const timer of r.disconnectTimers.values()) clearTimeout(timer);
+      r.disconnectTimers.clear();
+    }
+    partyRoomService.rooms.delete(code);
+  }
   io.close();
   server.close(done);
 });
@@ -202,5 +210,70 @@ test('Together 2.0 - Song Request Submission and Host Review', async () => {
 
   host.disconnect();
   guest.disconnect();
+});
+
+test('Together Room-Code-Only - Backend assigns unique FM code, enforces room full & preserves host playback on join', async () => {
+  const host = createClient();
+  const guest1 = createClient();
+  const guest2 = createClient();
+  await Promise.all([
+    waitForEvent(host, 'connect'),
+    waitForEvent(guest1, 'connect'),
+    waitForEvent(guest2, 'connect')
+  ]);
+
+  // Create without client code -> backend assigns unique FM-XXXX code
+  const roomState = await new Promise((resolve) => {
+    host.emit('room:create', {
+      name: 'Duo Room',
+      userName: 'Host',
+      userId: 'host_cap_1',
+      maxParticipants: 2
+    }, (ack) => resolve(ack));
+  });
+  assert.equal(roomState.success, true);
+  assert.match(roomState.room.code, /^FM-\d{4}$/);
+
+  // Host starts playing track at 42000ms
+  host.emit('sync_playback', {
+    code: roomState.room.code,
+    userId: 'host_cap_1',
+    track: { id: 'trk_active_1', title: 'Stay With Me', artist: 'Miki' },
+    currentTrackId: 'trk_active_1',
+    isPlaying: true,
+    position: 42000,
+    positionMs: 42000
+  });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  // First guest joins using normalized lowercase/spaces code -> host track & position preserved
+  const joinAck1 = await new Promise((resolve) => {
+    guest1.emit('room:join', {
+      code: `  ${roomState.room.code.toLowerCase()}  `,
+      userName: 'Guest 1',
+      userId: 'guest_cap_1'
+    }, (ack) => resolve(ack));
+  });
+  assert.equal(joinAck1.success, true);
+  assert.equal(joinAck1.room.code, roomState.room.code);
+  assert.equal(joinAck1.room.currentTrackId, 'trk_active_1');
+  assert.equal(joinAck1.room.isPlaying, true);
+  assert.equal(joinAck1.room.playbackPositionMs, 42000);
+
+  // Second guest rejected with ROOM_FULL
+  const joinAck2 = await new Promise((resolve) => {
+    guest2.emit('room:join', {
+      code: roomState.room.code,
+      userName: 'Guest 2',
+      userId: 'guest_cap_2'
+    }, (ack) => resolve(ack));
+  });
+  assert.equal(joinAck2.success, false);
+  assert.equal(joinAck2.errorCode, 'ROOM_FULL');
+  assert.match(joinAck2.error, /capacity/i);
+
+  host.disconnect();
+  guest1.disconnect();
+  guest2.disconnect();
 });
 

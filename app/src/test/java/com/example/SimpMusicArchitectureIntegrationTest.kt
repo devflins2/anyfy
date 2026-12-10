@@ -13,6 +13,7 @@ import com.example.service.integrations.ytmusic.YtMusicClient
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -32,6 +33,12 @@ class SimpMusicArchitectureIntegrationTest {
         context = ApplicationProvider.getApplicationContext()
         context.getSharedPreferences("anyfy_stream_url_cache", Context.MODE_PRIVATE).edit().clear().commit()
         context.getSharedPreferences("anyfy_yt_accounts", Context.MODE_PRIVATE).edit().clear().commit()
+        YtAccountManager.getInstance(context).clearAccounts()
+    }
+
+    @After
+    fun tearDown() {
+        YtAccountManager.getInstance(context).clearAccounts()
     }
 
     // =========================================================================

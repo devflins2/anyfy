@@ -205,16 +205,16 @@ class AndroidStorageOptimizationRegressionTest {
 
     @Test
     fun testCacheCleaning_removesOrphanTemporaryFiles() {
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val tempApk = File(updatesDir, "Anyfy-v1.0.0.apk.tmp").apply { writeText("temporary chunk") }
-        val diagExport = File(context.cacheDir, "anyfy_playback_diagnostics.txt").apply { writeText("diagnostics text") }
+        val sandboxDir = File(context.cacheDir, "updates_cleanup_test_${System.nanoTime()}").apply { mkdirs() }
+        val tempApk = File(sandboxDir, "Anyfy-v1.0.0.apk.tmp").apply { writeText("temporary chunk") }
+        val diagExport = File(sandboxDir, "anyfy_playback_diagnostics.txt").apply { writeText("diagnostics text") }
 
         assertTrue(tempApk.exists())
         assertTrue(diagExport.exists())
 
         // Simulate temporary cleanup logic
         if (diagExport.exists()) diagExport.delete()
-        updatesDir.listFiles()?.forEach { file ->
+        sandboxDir.listFiles()?.forEach { file ->
             if (file.name.endsWith(".tmp")) {
                 file.delete()
             }
@@ -222,5 +222,6 @@ class AndroidStorageOptimizationRegressionTest {
 
         assertFalse("Diagnostics share file should be cleaned", diagExport.exists())
         assertFalse("Interrupted .tmp download should be cleaned", tempApk.exists())
+        sandboxDir.deleteRecursively()
     }
 }

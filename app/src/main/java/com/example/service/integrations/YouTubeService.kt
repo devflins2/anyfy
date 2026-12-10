@@ -44,6 +44,16 @@ interface YouTubeService {
     fun getSharedOkHttpClient(): OkHttpClient? = null
     fun isStreamCached(trackId: String): Boolean = false
     fun getLastResolutionSource(): String? = null
+    suspend fun resolveStreamWithFallback(
+        videoId: String,
+        forceRefresh: Boolean = false,
+        excludedUrls: Set<String> = emptySet(),
+        requestId: Long? = null
+    ): Result<String> = resolveStreamUrl(videoId, forceRefresh, requestId)
+    fun getHeadersForResolvedUrl(url: String?): Map<String, String> =
+        YouTubeStreamHeaders.buildRequestHeadersForUrl(url)
+    fun invalidateCachedStream(videoId: String, badUrl: String? = null) {}
+    fun onNetworkChanged() {}
 
     companion object {
         fun isValidYouTubeVideoId(id: String?): Boolean {
@@ -175,6 +185,7 @@ interface YouTubeService {
 
 class LiveYouTubeService(
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .dns(NetworkResilientDns)
         .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
         .addInterceptor { chain ->
             val original = chain.request()
@@ -185,8 +196,9 @@ class LiveYouTubeService(
             requestBuilder.header("bypass-tunnel-reminder", "true")
             chain.proceed(requestBuilder.build())
         }
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 ) : YouTubeService {
     override fun getSharedOkHttpClient(): OkHttpClient = client
@@ -203,11 +215,15 @@ class LiveYouTubeService(
 
     override fun setContext(context: android.content.Context) {
         this.appContext = context.applicationContext
+        com.example.service.simpmusic.StreamQualityPrefs.bindContext(context.applicationContext)
+        simpMusicRepository.setContext(context.applicationContext)
         syncAuthCookies()
     }
 
     private val simpMusicRepository by lazy {
-        com.example.service.simpmusic.repository.SimpMusicStreamRepository(client)
+        com.example.service.simpmusic.repository.SimpMusicStreamRepository(client).also { repo ->
+            repo.setContext(appContext)
+        }
     }
 
     private fun syncAuthCookies() {
@@ -232,29 +248,84 @@ class LiveYouTubeService(
         } ?: false
     }
 
-    // High performance in-memory and persistent disk caches to eliminate repeated network calls
+    // Bounded high performance caches + in-flight coalescing
     private val searchCache = java.util.concurrent.ConcurrentHashMap<String, List<Track>>()
     private val streamCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    private val resolvedHeadersByUrl = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+    private val inFlightStreamResolutions = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Result<String>>>()
+    private val networkGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val MAX_STREAM_CACHE_SIZE = 64
     // YouTube signed URLs can expire in under an hour in some regions/conditions.
     // 45 min TTL prevents stale cached URLs reaching MediaPlayer with HTTP 403.
     private val STREAM_CACHE_TTL_MS = 45 * 60 * 1000L // 45 minutes
 
+    override fun onNetworkChanged() {
+        val gen = networkGeneration.incrementAndGet()
+        streamCache.clear()
+        resolvedHeadersByUrl.clear()
+        runCatching { simpMusicRepository.clearCache() }
+        runCatching { getDiskCache()?.clear() }
+        runCatching { client.connectionPool.evictAll() }
+        android.util.Log.i("LiveYouTubeService", "[NETWORK] Network changed (gen=$gen): evicted IP-bound stream caches & idle HTTP sockets")
+    }
+
     private fun getDiskCache(): com.example.service.cache.StreamUrlDiskCache? =
         appContext?.let { com.example.service.cache.StreamUrlDiskCache.getInstance(it) }
 
+    override fun getHeadersForResolvedUrl(url: String?): Map<String, String> {
+        if (url.isNullOrBlank()) return YouTubeStreamHeaders.buildRequestHeadersForUrl(url)
+        val base = YouTubeStreamHeaders.buildRequestHeadersForUrl(url).toMutableMap()
+        val extra = resolvedHeadersByUrl[url]
+        if (!extra.isNullOrEmpty()) {
+            extra.forEach { (k, v) ->
+                if (!k.equals("Range", ignoreCase = true) && v.isNotBlank()) {
+                    base[k] = v
+                }
+            }
+            base["Accept-Encoding"] = "identity"
+        }
+        return base
+    }
+
+    override fun invalidateCachedStream(videoId: String, badUrl: String?) {
+        val cleanId = videoId.removePrefix("yt_").removePrefix("online_").removePrefix("itunes_").trim()
+        streamCache.entries.removeIf { (k, v) ->
+            (k == cleanId || k.startsWith("${cleanId}_") || k == videoId) && (badUrl == null || v.first == badUrl)
+        }
+        val qualityPref = com.example.service.simpmusic.StreamQualityPrefs.quality.value
+        getDiskCache()?.remove("${cleanId}_${qualityPref.name}")
+        getDiskCache()?.remove(cleanId)
+        simpMusicRepository.invalidateVideo(cleanId, badUrl)
+        if (badUrl != null) resolvedHeadersByUrl.remove(badUrl)
+    }
+
+    private fun putBoundedMemoryStreamCache(key: String, url: String) {
+        if (url.isBlank() || YouTubeService.isStreamUrlExpired(url) || YouTubeService.isAudioPreviewUrl(url)) return
+        val now = System.currentTimeMillis()
+        streamCache.entries.removeIf { (now - it.value.second) >= STREAM_CACHE_TTL_MS || YouTubeService.isStreamUrlExpired(it.value.first) }
+        if (streamCache.size >= MAX_STREAM_CACHE_SIZE && !streamCache.containsKey(key)) {
+            val oldest = streamCache.entries.minByOrNull { it.value.second }?.key
+            if (oldest != null) streamCache.remove(oldest)
+        }
+        streamCache[key] = Pair(url, now)
+    }
+
     override fun isStreamCached(trackId: String): Boolean {
         val cleanId = trackId.removePrefix("yt_").removePrefix("online_").removePrefix("itunes_").trim()
-        val cached = streamCache[cleanId] ?: streamCache[trackId]
+        val qualityPref = com.example.service.simpmusic.StreamQualityPrefs.quality.value
+        val qualityKey = "${cleanId}_${qualityPref.name}"
+        val cached = streamCache[qualityKey] ?: streamCache[cleanId] ?: streamCache[trackId]
         if (cached != null) {
             val isExpired = YouTubeService.isStreamUrlExpired(cached.first)
             val isTtlExceeded = (System.currentTimeMillis() - cached.second) >= STREAM_CACHE_TTL_MS
             if (!isExpired && !isTtlExceeded) return true
+            streamCache.remove(qualityKey)
             streamCache.remove(cleanId)
             streamCache.remove(trackId)
         }
-        val diskUrl = getDiskCache()?.get(cleanId)
+        val diskUrl = getDiskCache()?.get(qualityKey) ?: getDiskCache()?.get(cleanId)
         if (!diskUrl.isNullOrBlank()) {
-            streamCache[cleanId] = Pair(diskUrl, System.currentTimeMillis())
+            putBoundedMemoryStreamCache(qualityKey, diskUrl)
             return true
         }
         return false
@@ -385,9 +456,17 @@ class LiveYouTubeService(
 
 
     override suspend fun resolveStreamUrl(videoId: String, forceRefresh: Boolean): Result<String> =
-        resolveStreamUrl(videoId, forceRefresh, null)
+        resolveStreamWithFallback(videoId, forceRefresh, emptySet(), null)
 
-    override suspend fun resolveStreamUrl(videoId: String, forceRefresh: Boolean, requestId: Long?): Result<String> = withContext(Dispatchers.IO) {
+    override suspend fun resolveStreamUrl(videoId: String, forceRefresh: Boolean, requestId: Long?): Result<String> =
+        resolveStreamWithFallback(videoId, forceRefresh, emptySet(), requestId)
+
+    override suspend fun resolveStreamWithFallback(
+        videoId: String,
+        forceRefresh: Boolean,
+        excludedUrls: Set<String>,
+        requestId: Long?
+    ): Result<String> = withContext(Dispatchers.IO) {
         val cleanId = videoId.removePrefix("yt_").trim()
         if (!YouTubeService.isValidYouTubeVideoId(cleanId)) {
             android.util.Log.w("LiveYouTubeService", "[resolveStreamUrl] INVALID_VIDEO_ID vid=${cleanId.take(4)}…")
@@ -396,59 +475,84 @@ class LiveYouTubeService(
 
         val effectiveReqId = requestId ?: PlaybackDiagnosticLogger.getActiveRequestId()
         syncAuthCookies()
+        val qualityPref = com.example.service.simpmusic.StreamQualityPrefs.quality.value
+        val qualityCacheKey = "${cleanId}_${qualityPref.name}"
 
-        // 0. Instant Cache check (Memory + Persistent Disk Cache)
-        if (!forceRefresh) {
-            val cached = streamCache[cleanId]
+        // 0. Instant Cache check (Memory + Persistent Disk Cache, scoped by Stream Quality preference)
+        if (!forceRefresh && excludedUrls.isEmpty()) {
+            val cached = streamCache[qualityCacheKey]
             if (cached != null) {
                 if ((System.currentTimeMillis() - cached.second) < STREAM_CACHE_TTL_MS && !YouTubeService.isStreamUrlExpired(cached.first)) {
                     lastResolutionSource = "Memory Cache"
                     android.util.Log.d("LiveYouTubeService", "[resolveStreamUrl] CACHE_HIT stage=0 source=memory vid=${cleanId.take(4)}…")
                     return@withContext Result.success(cached.first)
                 } else {
-                    streamCache.remove(cleanId)
+                    streamCache.remove(qualityCacheKey)
                 }
             }
-            val diskCached = getDiskCache()?.get(cleanId)
+            val diskCached = getDiskCache()?.get(qualityCacheKey)
             if (!diskCached.isNullOrBlank() && !YouTubeService.isStreamUrlExpired(diskCached)) {
-                streamCache[cleanId] = Pair(diskCached, System.currentTimeMillis())
+                putBoundedMemoryStreamCache(qualityCacheKey, diskCached)
                 lastResolutionSource = "Disk Cache"
                 android.util.Log.d("LiveYouTubeService", "[resolveStreamUrl] CACHE_HIT stage=0 source=disk vid=${cleanId.take(4)}…")
                 return@withContext Result.success(diskCached)
             }
         } else {
-            streamCache.remove(cleanId)
-            getDiskCache()?.remove(cleanId)
+            excludedUrls.forEach { bad -> invalidateCachedStream(cleanId, bad) }
+            if (forceRefresh && excludedUrls.isEmpty()) {
+                streamCache.remove(qualityCacheKey)
+                getDiskCache()?.remove(qualityCacheKey)
+            }
         }
 
-        // 1. SimpMusic 3-Tier Production Engine (QuickJS on-device cipher solver -> pipepipe.dev -> BravePipe)
+        // Coalesce concurrent requests for the same video/quality
+        if (!forceRefresh && excludedUrls.isEmpty()) {
+            inFlightStreamResolutions[qualityCacheKey]?.let { existing ->
+                return@withContext existing.await()
+            }
+        }
+        val deferred = kotlinx.coroutines.CompletableDeferred<Result<String>>()
+        val isOwner = if (!forceRefresh && excludedUrls.isEmpty()) {
+            inFlightStreamResolutions.putIfAbsent(qualityCacheKey, deferred) == null
+        } else true
+        if (!isOwner) {
+            return@withContext inFlightStreamResolutions[qualityCacheKey]?.await() ?: deferred.await()
+        }
+
         val extractionStart = System.currentTimeMillis()
-        try {
+        val result: Result<String> = try {
             PlaybackDiagnosticLogger.trace4_InnerTubeAttempt(
                 effectiveReqId,
-                clientName = "SimpMusic-Faraday",
+                clientName = "MultiTier-OnDevice",
                 success = true,
                 durationMs = 0L
             )
-            val streamResult = simpMusicRepository.getStreamUrl(cleanId, forceRefresh)
+            val streamResult = simpMusicRepository.getStreamDetails(cleanId, forceRefresh, excludedUrls)
             val duration = System.currentTimeMillis() - extractionStart
             if (streamResult.isSuccess) {
-                val directUrl = streamResult.getOrThrow()
-                lastResolutionSource = simpMusicRepository.getLastSource()
-                android.util.Log.i("LiveYouTubeService", "[resolveStreamUrl] OK vid=${cleanId.take(4)} source=$lastResolutionSource duration=${duration}ms")
-                streamCache[cleanId] = Pair(directUrl, System.currentTimeMillis())
-                getDiskCache()?.put(cleanId, directUrl, lastResolutionSource ?: "simpmusic")
+                val format = streamResult.getOrThrow()
+                val directUrl = format.audioUrl
+                lastResolutionSource = format.source
+                if (format.headers.isNotEmpty()) {
+                    resolvedHeadersByUrl[directUrl] = format.headers
+                }
+                android.util.Log.i("LiveYouTubeService", "[resolveStreamUrl] OK vid=${cleanId.take(4)} itag=${format.itag} source=$lastResolutionSource duration=${duration}ms")
+                putBoundedMemoryStreamCache(qualityCacheKey, directUrl)
+                getDiskCache()?.put(qualityCacheKey, directUrl, lastResolutionSource ?: "on-device")
                 PlaybackDiagnosticLogger.logExtractionComplete(
                     requestId = effectiveReqId,
                     success = true,
                     url = directUrl,
                     error = null,
-                    detailedSource = lastResolutionSource ?: "SimpMusic"
+                    detailedSource = lastResolutionSource ?: "On-Device"
                 )
-                return@withContext Result.success(directUrl)
+                Result.success(directUrl)
             } else {
-                val err = streamResult.exceptionOrNull()?.message ?: "Extraction failed"
-                android.util.Log.w("LiveYouTubeService", "[resolveStreamUrl] FAIL vid=${cleanId.take(4)} err=$err duration=${duration}ms")
+                val ex = streamResult.exceptionOrNull()
+                val err = ex?.message ?: "Extraction failed"
+                val code = (ex as? StreamException)?.code ?: StreamException.EXTRACTION_FAILURE
+                val recoverable = (ex as? StreamException)?.isRecoverable ?: true
+                android.util.Log.w("LiveYouTubeService", "[resolveStreamUrl] FAIL vid=${cleanId.take(4)} code=$code err=$err duration=${duration}ms")
                 PlaybackDiagnosticLogger.logExtractionComplete(
                     requestId = effectiveReqId,
                     success = false,
@@ -456,7 +560,7 @@ class LiveYouTubeService(
                     error = err,
                     detailedSource = simpMusicRepository.getLastSource()
                 )
-                return@withContext Result.failure(StreamException(StreamException.EXTRACTION_FAILURE, err, isRecoverable = true))
+                Result.failure(StreamException(code, err, isRecoverable = recoverable))
             }
         } catch (e: Throwable) {
             val err = e.message ?: "Unknown extraction error"
@@ -468,8 +572,14 @@ class LiveYouTubeService(
                 error = err,
                 detailedSource = "Exception"
             )
-            return@withContext Result.failure(StreamException(StreamException.EXTRACTION_FAILURE, err, isRecoverable = true))
+            Result.failure(StreamException(StreamException.EXTRACTION_FAILURE, err, isRecoverable = true))
+        } finally {
+            if (!forceRefresh && excludedUrls.isEmpty()) {
+                inFlightStreamResolutions.remove(qualityCacheKey, deferred)
+            }
         }
+        deferred.complete(result)
+        result
     }
 
     override suspend fun resolveTrackStream(track: Track, forceRefresh: Boolean): Result<String> =

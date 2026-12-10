@@ -5,9 +5,11 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import com.example.data.local.entity.LikedTrackEntity
+import com.example.data.local.entity.PlaybackEventEntity
 import com.example.data.local.entity.PlaylistEntity
 import com.example.data.local.entity.PlaylistTrackEntity
 import com.example.data.local.entity.RecentlyPlayedEntity
+import com.example.data.local.entity.SearchHistoryEntity
 import com.example.data.local.entity.TrackMetadataEntity
 import com.example.data.local.entity.UserEntity
 import kotlinx.coroutines.flow.Flow
@@ -37,11 +39,11 @@ interface MusicDao {
     @Query("SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE userId = :userId AND trackId = :trackId)")
     fun isTrackLiked(userId: String, trackId: String): Flow<Boolean>
 
-    // Playlists (Isolated per userId)
-    @Query("SELECT * FROM playlists WHERE userId = :userId ORDER BY createdAt DESC")
+    // Playlists (Isolated per userId; Library only shows explicitly saved/owned playlists)
+    @Query("SELECT * FROM playlists WHERE userId = :userId AND isSavedInLibrary = 1 ORDER BY createdAt DESC")
     fun getAllPlaylists(userId: String): Flow<List<PlaylistEntity>>
 
-    @Query("SELECT * FROM playlists WHERE userId = :userId ORDER BY createdAt DESC")
+    @Query("SELECT * FROM playlists WHERE userId = :userId AND isSavedInLibrary = 1 ORDER BY createdAt DESC")
     suspend fun getPlaylistsSnapshot(userId: String): List<PlaylistEntity>
 
     @Query("SELECT * FROM playlists WHERE id = :playlistId AND userId = :userId")
@@ -50,11 +52,31 @@ interface MusicDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPlaylist(playlist: PlaylistEntity)
 
+    @Query("UPDATE playlists SET isSavedInLibrary = :saved WHERE id = :playlistId AND userId = :userId")
+    suspend fun updatePlaylistLibraryState(playlistId: String, saved: Boolean, userId: String)
+
     @Query("UPDATE playlists SET name = :newName WHERE id = :playlistId AND userId = :userId")
     suspend fun renamePlaylist(playlistId: String, newName: String, userId: String)
 
     @Query("UPDATE playlists SET name = :newName, description = :newDescription, artwork = :newArtwork WHERE id = :playlistId AND userId = :userId")
     suspend fun updatePlaylistDetails(playlistId: String, newName: String, newDescription: String, newArtwork: String, userId: String)
+
+    @Query("""
+        UPDATE playlists
+        SET name = :newName,
+            description = CASE WHEN :newDescription != '' THEN :newDescription ELSE description END,
+            artwork = CASE WHEN :newArtwork != '' THEN :newArtwork ELSE artwork END,
+            ownerName = CASE WHEN :newOwnerName != '' THEN :newOwnerName ELSE ownerName END
+        WHERE id = :playlistId AND userId = :userId
+    """)
+    suspend fun repairPlaylistMetadata(
+        playlistId: String,
+        newName: String,
+        newDescription: String,
+        newArtwork: String,
+        newOwnerName: String,
+        userId: String
+    ): Int
 
     @Query("DELETE FROM playlists WHERE id = :playlistId AND userId = :userId")
     suspend fun deletePlaylist(playlistId: String, userId: String)
@@ -63,19 +85,28 @@ interface MusicDao {
     suspend fun deletePlaylistTracks(playlistId: String, userId: String)
 
     // Playlist Tracks (Isolated per userId)
-    @Query("SELECT trackId FROM playlist_tracks WHERE playlistId = :playlistId AND userId = :userId ORDER BY position ASC")
+    @Query("SELECT trackId FROM playlist_tracks WHERE playlistId = :playlistId AND userId = :userId ORDER BY position ASC, rowId ASC")
     fun getPlaylistTrackIds(playlistId: String, userId: String): Flow<List<String>>
 
     @Query("""
         SELECT tm.* FROM track_metadata tm
         INNER JOIN playlist_tracks pt ON tm.id = pt.trackId
         WHERE pt.playlistId = :playlistId AND pt.userId = :userId
-        ORDER BY pt.position ASC
+        ORDER BY pt.position ASC, pt.rowId ASC
     """)
     fun getPlaylistTracksMetadata(playlistId: String, userId: String): Flow<List<TrackMetadataEntity>>
 
-    @Query("SELECT trackId FROM playlist_tracks WHERE playlistId = :playlistId ORDER BY position ASC")
+    @Query("SELECT trackId FROM playlist_tracks WHERE playlistId = :playlistId ORDER BY position ASC, rowId ASC")
     fun getPlaylistTrackIds(playlistId: String): Flow<List<String>>
+
+    @Query("SELECT * FROM playlist_tracks WHERE playlistId = :playlistId AND userId = :userId ORDER BY position ASC, rowId ASC")
+    suspend fun getPlaylistTrackEntities(playlistId: String, userId: String): List<PlaylistTrackEntity>
+
+    @Query("UPDATE playlist_tracks SET setVideoId = :setVideoId WHERE playlistId = :playlistId AND trackId = :trackId AND userId = :userId")
+    suspend fun updatePlaylistTrackSetVideoId(playlistId: String, trackId: String, setVideoId: String, userId: String)
+
+    @Query("UPDATE playlist_tracks SET setVideoId = :setVideoId WHERE rowId = :rowId AND userId = :userId")
+    suspend fun updatePlaylistTrackSetVideoIdByRowId(rowId: Long, setVideoId: String, userId: String)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun addTrackToPlaylist(entry: PlaylistTrackEntity): Long
@@ -86,8 +117,17 @@ interface MusicDao {
     @Query("UPDATE playlist_tracks SET position = :position WHERE playlistId = :playlistId AND trackId = :trackId AND userId = :userId")
     suspend fun updateTrackPosition(playlistId: String, trackId: String, position: Int, userId: String)
 
+    @Query("UPDATE playlist_tracks SET position = :position WHERE rowId = :rowId AND userId = :userId")
+    suspend fun updateTrackPositionByRowId(rowId: Long, position: Int, userId: String)
+
     @Query("SELECT position FROM playlist_tracks WHERE playlistId = :playlistId AND trackId = :trackId AND userId = :userId LIMIT 1")
     suspend fun getPlaylistTrackPosition(playlistId: String, trackId: String, userId: String): Int?
+
+    @Query("DELETE FROM playlist_tracks WHERE rowId = :rowId AND userId = :userId")
+    suspend fun removeTrackByRowId(rowId: Long, userId: String)
+
+    @Query("DELETE FROM playlist_tracks WHERE playlistId = :playlistId AND setVideoId = :setVideoId AND userId = :userId")
+    suspend fun removeTrackBySetVideoId(playlistId: String, setVideoId: String, userId: String)
 
     @Query("DELETE FROM playlist_tracks WHERE playlistId = :playlistId AND trackId = :trackId AND userId = :userId")
     suspend fun removeTrackFromPlaylist(playlistId: String, trackId: String, userId: String)
@@ -157,4 +197,65 @@ interface MusicDao {
           )
     """)
     suspend fun trimOrphanMetadata(keepLimit: Int = 300): Int
+
+    // --- Playback Events Analytics ---
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPlaybackEvent(event: PlaybackEventEntity): Long
+
+    @Query("SELECT * FROM playback_events WHERE userId = :userId AND videoId = :videoId AND startedAtMs = :startedAtMs LIMIT 1")
+    suspend fun getPlaybackEventBySession(userId: String, videoId: String, startedAtMs: Long): PlaybackEventEntity?
+
+    @Query("UPDATE playback_events SET listenedMs = :listenedMs, completed = :completed WHERE id = :id")
+    suspend fun updatePlaybackEventProgress(id: Long, listenedMs: Long, completed: Boolean): Int
+
+    @Query("SELECT * FROM playback_events WHERE userId = :userId AND startedAtMs >= :fromMs AND startedAtMs <= :toMs ORDER BY startedAtMs DESC")
+    suspend fun getPlaybackEventsInRange(userId: String, fromMs: Long, toMs: Long): List<PlaybackEventEntity>
+
+    @Query("SELECT * FROM playback_events WHERE userId = :userId ORDER BY startedAtMs DESC")
+    fun getAllPlaybackEventsFlow(userId: String): Flow<List<PlaybackEventEntity>>
+
+    @Query("SELECT * FROM playback_events WHERE userId = :userId ORDER BY startedAtMs DESC")
+    suspend fun getAllPlaybackEvents(userId: String): List<PlaybackEventEntity>
+
+    @Query("DELETE FROM playback_events WHERE userId = :userId AND startedAtMs < :beforeMs")
+    suspend fun deletePlaybackEventsBefore(userId: String, beforeMs: Long): Int
+
+    @Query("DELETE FROM playback_events WHERE id = :id")
+    suspend fun deletePlaybackEventById(id: Long): Int
+
+    // --- Persistent Search History (kept strictly separate from listening history) ---
+
+    @Query("SELECT * FROM search_history WHERE userId = :userId ORDER BY searchedAtMs DESC, id DESC LIMIT :limit")
+    suspend fun getRecentSearchHistory(userId: String, limit: Int = 25): List<SearchHistoryEntity>
+
+    @Query("SELECT * FROM search_history WHERE userId = :userId ORDER BY searchedAtMs DESC, id DESC LIMIT :limit")
+    fun observeRecentSearchHistory(userId: String, limit: Int = 25): Flow<List<SearchHistoryEntity>>
+
+    @Query("SELECT * FROM search_history WHERE userId = :userId ORDER BY searchedAtMs DESC, id DESC LIMIT 1")
+    suspend fun getLatestSearchHistory(userId: String): SearchHistoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSearchHistory(entry: SearchHistoryEntity): Long
+
+    @Query("DELETE FROM search_history WHERE userId = :userId AND LOWER(query) = LOWER(:query)")
+    suspend fun deleteSearchHistoryByQuery(userId: String, query: String): Int
+
+    @Query("DELETE FROM search_history WHERE id = :id")
+    suspend fun deleteSearchHistoryById(id: Long): Int
+
+    @Query("DELETE FROM search_history WHERE userId = :userId")
+    suspend fun clearSearchHistory(userId: String): Int
+
+    @Query("""
+        DELETE FROM search_history
+        WHERE userId = :userId
+          AND id NOT IN (
+              SELECT id FROM search_history
+              WHERE userId = :userId
+              ORDER BY searchedAtMs DESC, id DESC
+              LIMIT :keepLimit
+          )
+    """)
+    suspend fun trimSearchHistory(userId: String, keepLimit: Int = 25): Int
 }

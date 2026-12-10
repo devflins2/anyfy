@@ -58,8 +58,8 @@ fun MiniPlayer(
     modifier: Modifier = Modifier
 ) {
     val miniPlayerShape = RoundedCornerShape(22.dp)
-    val effectiveDuration = if (durationMs > 0) durationMs else (currentTrack.durationSeconds * 1000L).coerceAtLeast(1000L)
-    val progressFraction = (currentPositionMs.toFloat() / effectiveDuration).coerceIn(0f, 1f)
+    val knownDurationMs = if (durationMs > 0L) durationMs else (currentTrack.durationSeconds * 1000L).coerceAtLeast(0L)
+    val progressFraction = if (knownDurationMs > 0L) (currentPositionMs.toFloat() / knownDurationMs).coerceIn(0f, 1f) else 0f
 
     Box(
         modifier = modifier

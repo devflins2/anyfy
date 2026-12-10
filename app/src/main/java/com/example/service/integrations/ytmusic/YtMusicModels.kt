@@ -17,6 +17,7 @@ package com.example.service.integrations.ytmusic
 import com.example.model.Album
 import com.example.model.Artist
 import com.example.model.Playlist
+import com.example.model.PlaylistSourceType
 import com.example.model.Track
 
 data class YtTrack(
@@ -28,8 +29,9 @@ data class YtTrack(
     val albumId: String = "",
     val artwork: String = "",
     val bannerArtwork: String = "",
-    val durationSeconds: Int = 180,
-    val isExplicit: Boolean = false
+    val durationSeconds: Int = 0,
+    val isExplicit: Boolean = false,
+    val setVideoId: String? = null
 ) {
     fun toTrack(): Track {
         val videoId = id.removePrefix("yt_").trim()
@@ -48,7 +50,7 @@ data class YtTrack(
             albumId = albumId.ifBlank { "alb_yt" },
             artwork = resolvedArtwork,
             bannerArtwork = resolvedBanner,
-            durationSeconds = durationSeconds.coerceAtLeast(10),
+            durationSeconds = durationSeconds.coerceAtLeast(0),
             audioUrl = null, // Audio stream is resolved on-demand via on-device yt-dlp
             genre = "Trending",
             bpm = 120,
@@ -191,19 +193,72 @@ data class YtPlaylist(
     val artwork: String = "",
     val trackCount: Int = 0,
     val tracks: List<YtTrack> = emptyList(),
-    val continuationToken: String? = null
+    val continuationToken: String? = null,
+    val isEditable: Boolean? = null,
+    val isSavedInLibrary: Boolean? = null
 ) {
-    fun toPlaylist(): Playlist {
+    fun toPlaylist(
+        fallbackSavedInLibrary: Boolean = false,
+        fallbackEditable: Boolean = false,
+        fallbackSourceType: PlaylistSourceType? = null
+    ): Playlist {
         val mappedTracks = tracks.map { it.toTrack() }
+        val resolvedCount = maxOf(trackCount, mappedTracks.size)
+        val cleanId = id.removePrefix("VL")
+        val isLikedSongs = cleanId.equals("LM", ignoreCase = true) || cleanId.equals("FEmusic_liked_videos", ignoreCase = true)
+        val editable = if (isLikedSongs) false else (isEditable ?: fallbackEditable)
+        val saved = if (isLikedSongs) false else (isSavedInLibrary ?: fallbackSavedInLibrary)
+        val resolvedSource = fallbackSourceType ?: when {
+            isLikedSongs -> PlaylistSourceType.LIKED_SONGS
+            editable -> PlaylistSourceType.USER_OWNED
+            saved -> PlaylistSourceType.SAVED_PUBLIC
+            else -> PlaylistSourceType.PUBLIC_UNSAVED
+        }
         return Playlist(
             id = id.ifBlank { "pl_yt_${System.currentTimeMillis()}" },
-            name = title.ifBlank { "YouTube Playlist" },
-            description = description.ifBlank { "Public YouTube Music playlist by $author" },
+            name = title.ifBlank { "Untitled Playlist" },
+            description = description.ifBlank { if (author.isNotBlank() && !editable) "YouTube Music playlist by $author" else "" },
             artwork = artwork.ifBlank { mappedTracks.firstOrNull()?.artwork ?: "" },
             trackIds = mappedTracks.map { it.id },
-            isUserCreated = false,
-            createdAt = System.currentTimeMillis()
+            isUserCreated = editable,
+            createdAt = System.currentTimeMillis(),
+            trackCount = resolvedCount,
+            subtitle = author,
+            sourceType = resolvedSource,
+            isSavedInLibrary = saved,
+            isEditable = editable,
+            ownerName = author
         )
+    }
+
+    companion object {
+        private val GENERIC_TITLES = setOf(
+            "youtube playlist",
+            "youtube music playlist",
+            "youtube music",
+            "youtube",
+            "playlist",
+            "untitled playlist",
+            "unknown playlist",
+            "new playlist"
+        )
+
+        fun isGenericTitle(title: String?): Boolean {
+            val clean = title?.trim()?.lowercase().orEmpty()
+            return clean.isBlank() || clean in GENERIC_TITLES
+        }
+
+        fun pickBestTitle(vararg candidates: String?): String {
+            for (c in candidates) {
+                val trimmed = c?.trim().orEmpty()
+                if (!isGenericTitle(trimmed)) return trimmed
+            }
+            for (c in candidates) {
+                val trimmed = c?.trim().orEmpty()
+                if (trimmed.isNotBlank()) return trimmed
+            }
+            return "Untitled Playlist"
+        }
     }
 }
 
@@ -214,6 +269,18 @@ data class YtHomeShelf(
     val albums: List<YtAlbum> = emptyList(),
     val artists: List<YtArtist> = emptyList(),
     val playlists: List<YtPlaylist> = emptyList()
+)
+
+data class YtBrowseCategory(
+    val title: String,
+    val browseId: String,
+    val params: String? = null,
+    val accentColorLong: Long = 0xFF383838L
+)
+
+data class YtMoodGenreSection(
+    val title: String,
+    val categories: List<YtBrowseCategory> = emptyList()
 )
 
 data class YtSearchResult(

@@ -21,10 +21,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DragHandle
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -65,6 +69,9 @@ fun QueueBottomSheet(
     currentTrackIndex: Int = 0,
     queue: List<Track>,
     isPlaying: Boolean = true,
+    isShuffle: Boolean = false,
+    onToggleShuffle: (() -> Unit)? = null,
+    onSaveQueueAsPlaylist: (() -> Unit)? = null,
     onSelectTrack: (Track) -> Unit = {},
     onSelectTrackIndex: ((Int, Track) -> Unit)? = null,
     onRemoveFromQueue: (Int) -> Unit,
@@ -150,15 +157,16 @@ fun QueueBottomSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 32.dp)
         ) {
-            // Header with Clear action
+            // Header with Shuffle, Save Playlist & Clear actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                val totalSec = remember(queue) { queue.sumOf { it.durationSeconds.coerceAtLeast(0) } }
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "PLAYBACK QUEUE",
+                        text = "PLAYBACK QUEUE • ${queue.size} TRACKS (${totalSec / 60}m)",
                         style = FlinsTheme.typography.overline,
                         color = FlinsTheme.colors.textMuted
                     )
@@ -168,18 +176,48 @@ fun QueueBottomSheet(
                         color = FlinsTheme.colors.textPrimary
                     )
                 }
-                if (upNextItems.isNotEmpty()) {
-                    GlassIconButton(
-                        onClick = { showClearConfirmDialog = true },
-                        size = 38.dp,
-                        testTag = "clear_queue_button"
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ClearAll,
-                            contentDescription = "Clear queue",
-                            tint = FlinsCyan,
-                            modifier = Modifier.size(18.dp)
-                        )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (onToggleShuffle != null) {
+                        GlassIconButton(
+                            onClick = onToggleShuffle,
+                            size = 38.dp,
+                            testTag = "queue_shuffle_button"
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Shuffle,
+                                contentDescription = "Toggle shuffle",
+                                tint = if (isShuffle) Color(0xFFF0F0F0) else FlinsTheme.colors.textMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (onSaveQueueAsPlaylist != null && queue.isNotEmpty()) {
+                        GlassIconButton(
+                            onClick = onSaveQueueAsPlaylist,
+                            size = 38.dp,
+                            testTag = "save_queue_playlist_button"
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                contentDescription = "Save queue as playlist",
+                                tint = FlinsCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (upNextItems.isNotEmpty()) {
+                        GlassIconButton(
+                            onClick = { showClearConfirmDialog = true },
+                            size = 38.dp,
+                            testTag = "clear_queue_button"
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ClearAll,
+                                contentDescription = "Clear queue",
+                                tint = FlinsCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -320,7 +358,13 @@ fun QueueBottomSheet(
                             .heightIn(min = 120.dp, max = maxListHeight),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        itemsIndexed(upNextItems, key = { _, track -> "${track.id}_${track.title}" }) { index, track ->
+                        val seenCounts = HashMap<String, Int>()
+                        val uniqueKeys = upNextItems.map { tr ->
+                            val occ = (seenCounts[tr.id] ?: 0) + 1
+                            seenCounts[tr.id] = occ
+                            "${tr.id}#$occ"
+                        }
+                        itemsIndexed(upNextItems, key = { idx, _ -> uniqueKeys[idx] }) { index, track ->
                             val isDragging = draggingIndex == index
                             val fullQueueIndex = safeCurrentIndex + 1 + index
 
@@ -452,7 +496,7 @@ fun QueueBottomSheet(
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
 
                                 // Duration
                                 Text(
@@ -461,13 +505,47 @@ fun QueueBottomSheet(
                                     color = FlinsTheme.colors.textMuted
                                 )
 
-                                Spacer(modifier = Modifier.width(4.dp))
+                                // Move Up / Down quick buttons
+                                if (upNextItems.size > 1) {
+                                    IconButton(
+                                        onClick = {
+                                            if (index > 0) {
+                                                onReorderQueue(fullQueueIndex, fullQueueIndex - 1)
+                                            }
+                                        },
+                                        enabled = index > 0,
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowUpward,
+                                            contentDescription = "Move up",
+                                            tint = if (index > 0) Color(0xFFBDBDBD) else Color(0xFF454545),
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (index < upNextItems.lastIndex) {
+                                                onReorderQueue(fullQueueIndex, fullQueueIndex + 1)
+                                            }
+                                        },
+                                        enabled = index < upNextItems.lastIndex,
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowDownward,
+                                            contentDescription = "Move down",
+                                            tint = if (index < upNextItems.lastIndex) Color(0xFFBDBDBD) else Color(0xFF454545),
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
 
                                 // 3. Isolated Remove Button (Does not bubble to track selection)
                                 IconButton(
                                     onClick = { onRemoveFromQueue(fullQueueIndex) },
                                     modifier = Modifier
-                                        .size(38.dp)
+                                        .size(34.dp)
                                         .testTag("remove_queue_item_$index")
                                 ) {
                                     Icon(

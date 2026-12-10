@@ -99,6 +99,7 @@ fun GlassButton(
 fun GlassIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     size: Dp = 44.dp,
     shape: Shape = CircleShape,
     backgroundColor: Color = Color(0xFF282828),
@@ -123,6 +124,7 @@ fun GlassIconButton(
                 shape = shape
             )
             .clickable(
+                enabled = enabled,
                 interactionSource = interactionSource,
                 indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.3f)),
                 onClick = onClick

@@ -425,7 +425,8 @@ class MusicPlayerService : Service() {
         lastReportedPositionMs = position
         lastPlaybackStateUpdateTimeMs = now
 
-        val playbackSpeed = if (isPlaying) 1.0f else 0.0f
+        val activeSpeed = playbackService?.uiState?.value?.playbackSpeed ?: 1.0f
+        val playbackSpeed = if (isPlaying) activeSpeed else 0.0f
         val state = if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
         val playbackState = PlaybackStateCompat.Builder()
             .setActions(

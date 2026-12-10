@@ -1,15 +1,16 @@
 {
-  "versionCode": 101,
-  "versionName": "1.0.1",
-  "apkUrl": "https://github.com/devflins2/anyfy/releases/download/v1.0.1/Anyfy-release.apk",
-  "sha256": "bfa9ecfddd3bffae74ebbbdb7c785d1cd1821f4845bfc72a050f984847bd5772",
+  "versionCode": 110,
+  "versionName": "1.1.0",
+  "apkUrl": "https://github.com/devflins2/anyfy/releases/download/v1.1.0/Anyfy-release.apk",
+  "sha256": "60a761ee341a2d8531ca2edb661bfe27edf5c55946bca746e2f14572576686da",
   "releaseNotes": [
-    "YouTube Music two-way playlist synchronization & remote write-back",
-    "Fixed Together Listening playlist import overlay navigation bug",
-    "Optimized storage footprint: ~50% APK size reduction (~37.9 MB) with R8 shrinking",
-    "Fixed duplicate YouTube Music integration entry in Settings screen",
-    "Fixed notification timeline scrubber freezing & instant replay for completed songs",
-    "Enhanced automatic in-app update detection on cold startup with resilient endpoint fallback"
+    "Redesigned Spotify-inspired Library with Playlists, Albums, and Artists filters & sorting",
+    "Dedicated Liked Songs playlist row opening directly in PlaylistDetailScreen",
+    "New Monthly & Yearly Recap Hub with real listening statistics, trends, and archives",
+    "Persistent Room Search History (DB v9) with category badges and management",
+    "Lightweight first-time onboarding tour & Settings feature guide",
+    "Room-code-only Together Listening and removed user-facing Radio feature",
+    "Improved Jio/cellular streaming resilience, audio output routing, and EQ layout"
   ],
   "mandatory": false
 }

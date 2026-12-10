@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
@@ -49,6 +50,7 @@ fun SongRow(
     isLiked: Boolean = false,
     onLikeToggle: (() -> Unit)? = null,
     onMoreClick: (() -> Unit)? = null,
+    onAddToQueueClick: (() -> Unit)? = null,
     onArtistClick: ((String) -> Unit)? = null,
     onAlbumClick: ((String) -> Unit)? = null,
     testTag: String = "song_row_${track.id}"
@@ -199,7 +201,7 @@ fun SongRow(
                         text = track.title,
                         style = FlinsTheme.typography.titleMedium,
                         color = if (isCurrentPlaying) Color(0xFFF0F0F0) else FlinsTheme.colors.textPrimary,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
@@ -213,6 +215,16 @@ fun SongRow(
                     }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
+                val isNavigableArtist = track.artist.isNotBlank() &&
+                    !track.artist.equals("YouTube Music", ignoreCase = true) &&
+                    !track.artist.equals("Unknown Artist", ignoreCase = true)
+                val cleanAlbLower = track.album.trim().lowercase()
+                val hasPlaylistAlbumId = track.albumId.startsWith("VL") ||
+                    track.albumId.startsWith("PL") ||
+                    track.albumId.startsWith("RD")
+                val isNavigableAlbum = !hasPlaylistAlbumId &&
+                    cleanAlbLower.isNotBlank() &&
+                    cleanAlbLower !in setOf("single", "album", "ep", "unknown album", "flins records", "youtube stream")
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
@@ -225,11 +237,14 @@ fun SongRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .testTag("artist_text_${track.id}")
-                            .clickable(
-                                enabled = onArtistClick != null,
-                                indication = ripple(bounded = false, radius = 18.dp, color = Color(0x33FFFFFF)),
-                                interactionSource = remember { MutableInteractionSource() },
-                                onClick = { onArtistClick?.invoke(track.artistId.ifBlank { track.artist }) }
+                            .then(
+                                if (onArtistClick != null && isNavigableArtist) {
+                                    Modifier.clickable(
+                                        indication = ripple(bounded = false, radius = 18.dp, color = Color(0x33FFFFFF)),
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        onClick = { onArtistClick.invoke(track.artist) }
+                                    )
+                                } else Modifier
                             )
                             .padding(vertical = 2.dp)
                     )
@@ -247,11 +262,14 @@ fun SongRow(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .testTag("album_text_${track.id}")
-                                .clickable(
-                                    enabled = onAlbumClick != null,
-                                    indication = ripple(bounded = false, radius = 18.dp, color = Color(0x33FFFFFF)),
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    onClick = { onAlbumClick?.invoke(track.album) }
+                                .then(
+                                    if (onAlbumClick != null && isNavigableAlbum) {
+                                        Modifier.clickable(
+                                            indication = ripple(bounded = false, radius = 18.dp, color = Color(0x33FFFFFF)),
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            onClick = { onAlbumClick.invoke(track.album) }
+                                        )
+                                    } else Modifier
                                 )
                                 .padding(vertical = 2.dp)
                         )
@@ -288,6 +306,23 @@ fun SongRow(
                         contentDescription = if (isLiked) "Unlike" else "Like",
                         tint = if (isLiked) Color(0xFFF0F0F0) else FlinsTheme.colors.textMuted,
                         modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            // Add to Queue Quick Action (optional, isolated hitbox)
+            if (onAddToQueueClick != null) {
+                IconButton(
+                    onClick = onAddToQueueClick,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("queue_button_${track.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                        contentDescription = "Add ${track.title} to queue",
+                        tint = FlinsTheme.colors.textMuted,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }

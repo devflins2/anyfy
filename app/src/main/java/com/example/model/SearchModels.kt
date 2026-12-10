@@ -6,6 +6,7 @@ package com.example.model
 enum class SearchCategory(val label: String) {
     ALL("All"),
     SONGS("Songs"),
+    VIDEOS("Videos"),
     ARTISTS("Artists"),
     ALBUMS("Albums"),
     PLAYLISTS("Playlists");
@@ -44,6 +45,7 @@ data class UnifiedSearchResult(
     val suggestions: List<String> = emptyList(),
     val continuationToken: String? = null,
     val category: SearchCategory = SearchCategory.ALL,
+    val directMatchLabel: String? = null,
     val isFromCache: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 ) {
@@ -54,6 +56,7 @@ data class UnifiedSearchResult(
         return when (category) {
             SearchCategory.ALL -> this
             SearchCategory.SONGS -> copy(artists = emptyList(), albums = emptyList(), playlists = emptyList())
+            SearchCategory.VIDEOS -> copy(artists = emptyList(), albums = emptyList(), playlists = emptyList())
             SearchCategory.ARTISTS -> copy(tracks = emptyList(), albums = emptyList(), playlists = emptyList())
             SearchCategory.ALBUMS -> copy(tracks = emptyList(), artists = emptyList(), playlists = emptyList())
             SearchCategory.PLAYLISTS -> copy(tracks = emptyList(), artists = emptyList(), albums = emptyList())

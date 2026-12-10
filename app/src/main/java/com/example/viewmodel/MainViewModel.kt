@@ -38,8 +38,11 @@ import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -67,12 +70,154 @@ class MainViewModel(
     val repository: MusicRepository,
     private val playbackService: PlaybackService = PlaybackService(),
     private val realtimeService: RealtimeRoomService = InMemoryRealtimeService(),
-    private val searchHistoryRepository: SearchHistoryRepository = PersistentSearchHistoryRepository(),
+    private val searchHistoryRepository: SearchHistoryRepository = PersistentSearchHistoryRepository(dao = repository.dao),
     private val searchEngine: MusicSearchEngine = MusicSearchEngine(repository),
     private val searchCache: SearchCache = SearchCache(),
     val userPreferencesRepository: UserPreferencesRepository = PersistentUserPreferencesRepository(),
-    val appUpdateManager: com.example.service.update.AppUpdateManager? = null
+    val appUpdateManager: com.example.service.update.AppUpdateManager? = null,
+    private val invitePreviewFetcher: suspend (String, List<String>) -> Result<com.example.service.integrations.RoomInvitePreview> = { code, urls ->
+        com.example.service.integrations.TogetherInviteLinks.fetchRoomPreview(code, urls)
+    },
+    private val onboardingPreferences: com.example.service.onboarding.OnboardingPreferences? =
+        com.example.FlinsApplication.instance?.let { com.example.service.onboarding.OnboardingPreferences.getInstance(it) }
 ) : ViewModel() {
+
+    // First-Time Onboarding, Interactive Tour & Settings Feature Guide
+    private val _onboardingStateFallback = MutableStateFlow(com.example.service.onboarding.OnboardingPersistenceState())
+    val onboardingPersistenceState: StateFlow<com.example.service.onboarding.OnboardingPersistenceState> =
+        onboardingPreferences?.state ?: _onboardingStateFallback.asStateFlow()
+
+    private val _isOnboardingWelcomeVisible = MutableStateFlow(false)
+    val isOnboardingWelcomeVisible: StateFlow<Boolean> = _isOnboardingWelcomeVisible.asStateFlow()
+
+    private val _isOnboardingTourVisible = MutableStateFlow(false)
+    val isOnboardingTourVisible: StateFlow<Boolean> = _isOnboardingTourVisible.asStateFlow()
+
+    private val _onboardingChapterIndex = MutableStateFlow(0)
+    val onboardingChapterIndex: StateFlow<Int> = _onboardingChapterIndex.asStateFlow()
+
+    private val _isFeatureGuideOpen = MutableStateFlow(false)
+    val isFeatureGuideOpen: StateFlow<Boolean> = _isFeatureGuideOpen.asStateFlow()
+
+    private var hasEvaluatedInitialOnboarding = false
+
+    fun getOnboardingChapters(): List<com.example.service.onboarding.OnboardingChapter> {
+        val isAdmin = AdminDashboardViewModel.isAccountAdmin(_activeYtAccount.value)
+        return com.example.service.onboarding.OnboardingCatalog.buildChapters(isAdmin = isAdmin)
+    }
+
+    fun getSettingsGuideTopics(): List<com.example.service.onboarding.SettingGuideTopic> {
+        val isAdmin = AdminDashboardViewModel.isAccountAdmin(_activeYtAccount.value)
+        return com.example.service.onboarding.OnboardingCatalog.buildSettingsTopics(isAdmin = isAdmin)
+    }
+
+    fun evaluateOnboardingOnFirstEnter(currentVersionCode: Int = com.example.BuildConfig.VERSION_CODE) {
+        if (hasEvaluatedInitialOnboarding) return
+        hasEvaluatedInitialOnboarding = true
+        val prefs = onboardingPreferences ?: return
+        val shouldShowWelcome = prefs.resolveFirstLaunchAndUpgrade(currentVersionCode)
+        if (shouldShowWelcome) {
+            _isOnboardingWelcomeVisible.value = true
+        }
+    }
+
+    fun startOnboardingTourFromWelcome() {
+        onboardingPreferences?.markWelcomeSeen()
+        _isOnboardingWelcomeVisible.value = false
+        _onboardingChapterIndex.value = 0
+        _isOnboardingTourVisible.value = true
+        syncTabForChapter(0)
+    }
+
+    fun skipOnboardingWelcome() {
+        onboardingPreferences?.markOnboardingCompleted(markAllChapters = false)
+        _isOnboardingWelcomeVisible.value = false
+        _isOnboardingTourVisible.value = false
+    }
+
+    fun nextOnboardingChapter() {
+        val chapters = getOnboardingChapters()
+        val idx = _onboardingChapterIndex.value
+        chapters.getOrNull(idx)?.let { onboardingPreferences?.markChapterCompleted(it.id) }
+        if (idx + 1 < chapters.size) {
+            val nextIdx = idx + 1
+            _onboardingChapterIndex.value = nextIdx
+            syncTabForChapter(nextIdx)
+        } else {
+            finishOnboardingTour()
+        }
+    }
+
+    fun previousOnboardingChapter() {
+        val prevIdx = (_onboardingChapterIndex.value - 1).coerceAtLeast(0)
+        _onboardingChapterIndex.value = prevIdx
+        syncTabForChapter(prevIdx)
+    }
+
+    fun skipOnboardingTour() {
+        onboardingPreferences?.markOnboardingCompleted(markAllChapters = false)
+        _isOnboardingTourVisible.value = false
+        _isOnboardingWelcomeVisible.value = false
+    }
+
+    fun finishOnboardingTour() {
+        val chapters = getOnboardingChapters()
+        onboardingPreferences?.markOnboardingCompleted(
+            markAllChapters = true,
+            allChapterIds = chapters.map { it.id }
+        )
+        _isOnboardingTourVisible.value = false
+        _isOnboardingWelcomeVisible.value = false
+    }
+
+    fun startOnboardingChapter(index: Int) {
+        val chapters = getOnboardingChapters()
+        val safeIdx = index.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+        _isSettingsOpen.value = false
+        _isEqualizerOpen.value = false
+        _isAdminDashboardOpen.value = false
+        _isOnboardingWelcomeVisible.value = false
+        _onboardingChapterIndex.value = safeIdx
+        _isOnboardingTourVisible.value = true
+        syncTabForChapter(safeIdx)
+    }
+
+    fun replayOnboarding(includeWelcome: Boolean = true) {
+        _isFeatureGuideOpen.value = false
+        _isSettingsOpen.value = false
+        _isEqualizerOpen.value = false
+        _isAdminDashboardOpen.value = false
+        _onboardingChapterIndex.value = 0
+        if (includeWelcome) {
+            _isOnboardingTourVisible.value = false
+            _isOnboardingWelcomeVisible.value = true
+        } else {
+            _isOnboardingWelcomeVisible.value = false
+            _isOnboardingTourVisible.value = true
+            syncTabForChapter(0)
+        }
+    }
+
+    fun openFeatureGuide() {
+        _isFeatureGuideOpen.value = true
+    }
+
+    fun closeFeatureGuide() {
+        _isFeatureGuideOpen.value = false
+    }
+
+    fun markSettingTipSeen(settingKey: String) {
+        onboardingPreferences?.markSettingTipSeen(settingKey)
+    }
+
+    private fun syncTabForChapter(index: Int) {
+        val chapter = getOnboardingChapters().getOrNull(index) ?: return
+        chapter.targetTab?.let { target ->
+            if (_currentTab.value != target) {
+                _currentTab.value = target
+            }
+        }
+    }
 
     // Splash animation completion flag
     private val _isSplashCompleted = MutableStateFlow(false)
@@ -94,6 +239,10 @@ class MainViewModel(
     private val _selectedArtist = MutableStateFlow<Artist?>(null)
     val selectedArtist: StateFlow<Artist?> = _selectedArtist.asStateFlow()
 
+    private val _isLoadingArtist = MutableStateFlow(false)
+    val isLoadingArtist: StateFlow<Boolean> = _isLoadingArtist.asStateFlow()
+    private var artistLoadJob: kotlinx.coroutines.Job? = null
+
     private val _selectedAlbum = MutableStateFlow<Album?>(null)
     val selectedAlbum: StateFlow<Album?> = _selectedAlbum.asStateFlow()
 
@@ -101,14 +250,38 @@ class MainViewModel(
     private val _selectedPlaylistOverride = MutableStateFlow<Playlist?>(null)
     val selectedPlaylist: StateFlow<Playlist?> = combine(
         _selectedPlaylistId,
-        repository.playlists,
+        repository.playlists.onStart { emit(emptyList()) },
         _selectedPlaylistOverride
     ) { id, list, override ->
         if (id == null) null
         else {
-            val fromList = list.find { it.id == id || it.id == id.removePrefix("VL") || "VL${it.id}" == id }
-            val dynamic = repository.getDynamicPlaylist(id) ?: repository.getDynamicPlaylist(id.removePrefix("VL"))
-            override?.takeIf { it.id == id || it.id == id.removePrefix("VL") || "VL${it.id}" == id } ?: dynamic ?: fromList
+            val canon = repository.canonicalPlaylistId(id)
+            val fromList = list.find { it.id == id || repository.canonicalPlaylistId(it.id) == canon }
+            val dynamic = repository.getDynamicPlaylist(id) ?: repository.getDynamicPlaylist(canon)
+            val matchingOverride = override?.takeIf {
+                it.id == id || repository.canonicalPlaylistId(it.id) == canon
+            }
+            when {
+                fromList != null -> {
+                    val mergedTracks = fromList.trackIds.ifEmpty {
+                        dynamic?.trackIds ?: matchingOverride?.trackIds.orEmpty()
+                    }
+                    fromList.copy(
+                        name = com.example.service.integrations.ytmusic.YtPlaylist.pickBestTitle(
+                            dynamic?.name,
+                            matchingOverride?.name,
+                            fromList.name
+                        ),
+                        trackIds = mergedTracks,
+                        trackCount = maxOf(fromList.trackCount, mergedTracks.size, dynamic?.trackCount ?: 0),
+                        description = fromList.description.ifBlank { dynamic?.description ?: matchingOverride?.description.orEmpty() },
+                        artwork = fromList.artwork.ifBlank { dynamic?.artwork ?: matchingOverride?.artwork.orEmpty() },
+                        subtitle = fromList.subtitle.ifBlank { dynamic?.subtitle ?: matchingOverride?.subtitle.orEmpty() },
+                        ownerName = fromList.ownerName.ifBlank { dynamic?.ownerName ?: matchingOverride?.ownerName.orEmpty() }
+                    )
+                }
+                else -> dynamic ?: matchingOverride
+            }
         }
     }.stateIn(
         scope = viewModelScope,
@@ -119,6 +292,90 @@ class MainViewModel(
     // Settings Screen Navigation
     private val _isSettingsOpen = MutableStateFlow(false)
     val isSettingsOpen: StateFlow<Boolean> = _isSettingsOpen.asStateFlow()
+
+    // Equalizer Screen Navigation
+    private val _isEqualizerOpen = MutableStateFlow(false)
+    val isEqualizerOpen: StateFlow<Boolean> = _isEqualizerOpen.asStateFlow()
+
+    // Browse Charts & Moods/Genres State
+    private val _isBrowseOpen = MutableStateFlow(false)
+    val isBrowseOpen: StateFlow<Boolean> = _isBrowseOpen.asStateFlow()
+
+    private val _browseCharts = MutableStateFlow<List<com.example.ui.screens.browse.BrowseShelfUiModel>>(emptyList())
+    val browseCharts: StateFlow<List<com.example.ui.screens.browse.BrowseShelfUiModel>> = _browseCharts.asStateFlow()
+
+    private val _browseMoodSections = MutableStateFlow<List<com.example.service.integrations.ytmusic.YtMoodGenreSection>>(emptyList())
+    val browseMoodSections: StateFlow<List<com.example.service.integrations.ytmusic.YtMoodGenreSection>> = _browseMoodSections.asStateFlow()
+
+    private val _selectedBrowseCategory = MutableStateFlow<com.example.service.integrations.ytmusic.YtBrowseCategory?>(null)
+    val selectedBrowseCategory: StateFlow<com.example.service.integrations.ytmusic.YtBrowseCategory?> = _selectedBrowseCategory.asStateFlow()
+
+    private val _browseCategoryShelves = MutableStateFlow<List<com.example.ui.screens.browse.BrowseShelfUiModel>>(emptyList())
+    val browseCategoryShelves: StateFlow<List<com.example.ui.screens.browse.BrowseShelfUiModel>> = _browseCategoryShelves.asStateFlow()
+
+    private val _isLoadingBrowse = MutableStateFlow(false)
+    val isLoadingBrowse: StateFlow<Boolean> = _isLoadingBrowse.asStateFlow()
+
+    // Listening Analytics, Monthly Recap & Yearly Wrapped State
+    private val analyticsRepository = com.example.service.analytics.AnalyticsRepository(repository.dao)
+    private val _isAnalyticsOpen = MutableStateFlow(false)
+    val isAnalyticsOpen: StateFlow<Boolean> = _isAnalyticsOpen.asStateFlow()
+    private val _isMonthlyRecapOpen = MutableStateFlow(false)
+    val isMonthlyRecapOpen: StateFlow<Boolean> = _isMonthlyRecapOpen.asStateFlow()
+    private val _isWrappedOpen = MutableStateFlow(false)
+    val isWrappedOpen: StateFlow<Boolean> = _isWrappedOpen.asStateFlow()
+    private val _isRecapHubOpen = MutableStateFlow(false)
+    val isRecapHubOpen: StateFlow<Boolean> = _isRecapHubOpen.asStateFlow()
+
+    private val _analyticsRange = MutableStateFlow(com.example.service.analytics.AnalyticsRange.MONTH)
+    val analyticsRange: StateFlow<com.example.service.analytics.AnalyticsRange> = _analyticsRange.asStateFlow()
+    private val _analyticsReport = MutableStateFlow(com.example.service.analytics.AnalyticsReport(com.example.service.analytics.AnalyticsRange.MONTH))
+    val analyticsReport: StateFlow<com.example.service.analytics.AnalyticsReport> = _analyticsReport.asStateFlow()
+
+    private val recapCalendar: java.util.Calendar = java.util.Calendar.getInstance()
+    private val _recapYearMonth = MutableStateFlow(recapCalendar.get(java.util.Calendar.YEAR) to recapCalendar.get(java.util.Calendar.MONTH))
+    private val _monthlyRecapReport = MutableStateFlow(
+        com.example.service.analytics.MonthlyRecapReport(
+            year = _recapYearMonth.value.first,
+            monthZeroBased = _recapYearMonth.value.second,
+            monthLabel = ""
+        )
+    )
+    val monthlyRecapReport: StateFlow<com.example.service.analytics.MonthlyRecapReport> = _monthlyRecapReport.asStateFlow()
+
+    private val _wrappedYear = MutableStateFlow(recapCalendar.get(java.util.Calendar.YEAR))
+    private val _wrappedReport = MutableStateFlow(com.example.service.analytics.WrappedReport(year = recapCalendar.get(java.util.Calendar.YEAR)))
+    val wrappedReport: StateFlow<com.example.service.analytics.WrappedReport> = _wrappedReport.asStateFlow()
+
+    private val _recapHubSummary = MutableStateFlow(com.example.service.analytics.RecapHubSummary())
+    val recapHubSummary: StateFlow<com.example.service.analytics.RecapHubSummary> = _recapHubSummary.asStateFlow()
+
+    // Radio Builder & Replay Mix State
+    private val personalizedAutoplayEngine = com.example.service.radio.PersonalizedAutoplayEngine(
+        repository = repository,
+        analyticsRepository = analyticsRepository,
+        ytMusicService = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+    )
+    private val _isReplayMixOpen = MutableStateFlow(false)
+    val isReplayMixOpen: StateFlow<Boolean> = _isReplayMixOpen.asStateFlow()
+    private val _selectedReplayVariant = MutableStateFlow(com.example.service.mix.ReplayMixVariant.HEAVY_ROTATION)
+    val selectedReplayVariant: StateFlow<com.example.service.mix.ReplayMixVariant> = _selectedReplayVariant.asStateFlow()
+    private val _replayMixResult = MutableStateFlow(
+        com.example.service.mix.ReplayMixResult(
+            variant = com.example.service.mix.ReplayMixVariant.HEAVY_ROTATION,
+            tracks = emptyList(),
+            basedOnEventsCount = 0
+        )
+    )
+    val replayMixResult: StateFlow<com.example.service.mix.ReplayMixResult> = _replayMixResult.asStateFlow()
+    private val _isRefreshingReplayMix = MutableStateFlow(false)
+    val isRefreshingReplayMix: StateFlow<Boolean> = _isRefreshingReplayMix.asStateFlow()
+
+    private val sessionLock = Any()
+    private var activeTelemetryTrack: Track? = null
+    private var activeTelemetryStartMs: Long = 0L
+    private var activeTelemetryListenedMs: Long = 0L
+    private var activeTelemetryUserId: String = ""
 
     // Admin Dashboard Navigation
     private val _isAdminDashboardOpen = MutableStateFlow(false)
@@ -143,6 +400,9 @@ class MainViewModel(
 
     private val _activeTrackOptions = MutableStateFlow<Track?>(null)
     val activeTrackOptions: StateFlow<Track?> = _activeTrackOptions.asStateFlow()
+
+    private val _activeSongDetails = MutableStateFlow<Track?>(null)
+    val activeSongDetails: StateFlow<Track?> = _activeSongDetails.asStateFlow()
 
     private val _addToPlaylistTrack = MutableStateFlow<Track?>(null)
     val addToPlaylistTrack: StateFlow<Track?> = _addToPlaylistTrack.asStateFlow()
@@ -184,6 +444,168 @@ class MainViewModel(
     private val _joinErrorMessage = MutableStateFlow<String?>(null)
     val joinErrorMessage: StateFlow<String?> = _joinErrorMessage.asStateFlow()
 
+    private val _isValidatingRoomCode = MutableStateFlow(false)
+    val isValidatingRoomCode: StateFlow<Boolean> = _isValidatingRoomCode.asStateFlow()
+
+    data class PendingRoomInviteUiState(
+        val code: String,
+        val preview: com.example.service.integrations.RoomInvitePreview? = null,
+        val isLoading: Boolean = false,
+        val errorMessage: String? = null,
+        val replacingActiveRoomName: String? = null
+    )
+
+    private val _pendingRoomInvite = MutableStateFlow<PendingRoomInviteUiState?>(null)
+    val pendingRoomInvite: StateFlow<PendingRoomInviteUiState?> = _pendingRoomInvite.asStateFlow()
+    private var deferredLegacyNoticeBeforeSignIn: String? = null
+    private var lastHandledInviteKey: String? = null
+
+    fun clearJoinError() {
+        _joinErrorMessage.value = null
+    }
+
+    /**
+     * Legacy Together invite URLs are no longer used to auto-create or auto-join rooms.
+     * Handle them safely and instruct the user to join via room code instead.
+     */
+    fun handleDeepLinkUri(
+        uriString: String?,
+        isSignedIn: Boolean = _activeYtAccount.value != null || repository.currentUserId.value.isNotBlank()
+    ) {
+        val legacyNotice = com.example.service.integrations.TogetherInviteLinks.parseLegacyInviteNotice(uriString)
+        if (legacyNotice == null) {
+            if (!uriString.isNullOrBlank() &&
+                (uriString.contains("join", ignoreCase = true) || uriString.contains("together", ignoreCase = true))
+            ) {
+                showUserMessage("Together Listening uses room codes (e.g. FM-2269) instead of invitation links.")
+            }
+            return
+        }
+
+        val message = if (!legacyNotice.hintCode.isNullOrBlank()) {
+            "Invitation links are retired. Enter room code ${legacyNotice.hintCode} on the Together tab to join."
+        } else {
+            "Invitation links are retired. Ask your host for a room code (e.g. FM-2269) on the Together tab."
+        }
+
+        if (!isSignedIn) {
+            deferredLegacyNoticeBeforeSignIn = message
+            showUserMessage(message)
+            return
+        }
+
+        deferredLegacyNoticeBeforeSignIn = null
+        selectTab(MainTab.TOGETHER)
+        showUserMessage(message)
+    }
+
+    /**
+     * Validates a manually entered room code against the backend before showing room preview
+     * and connecting via Socket.IO.
+     */
+    fun lookupRoomByCode(
+        rawCode: String,
+        isSignedIn: Boolean = _activeYtAccount.value != null || repository.currentUserId.value.isNotBlank()
+    ) {
+        if (!isSignedIn) {
+            _joinErrorMessage.value = "Authentication required: please sign in before joining a room."
+            return
+        }
+
+        val normalizedCode = com.example.service.integrations.TogetherInviteLinks.normalizeRoomCode(rawCode)
+        if (normalizedCode.isBlank()) {
+            _joinErrorMessage.value = "Invalid room code. Enter a code like FM-2269."
+            return
+        }
+
+        val currentRoom = activeRoom.value
+        if (currentRoom != null && currentRoom.code.equals(normalizedCode, ignoreCase = true)) {
+            _joinErrorMessage.value = null
+            closeJoinRoomSheet()
+            selectTab(MainTab.TOGETHER)
+            showUserMessage("Already in room ${currentRoom.code}")
+            return
+        }
+
+        if (_isValidatingRoomCode.value) return
+        _isValidatingRoomCode.value = true
+        _joinErrorMessage.value = null
+        lastHandledInviteKey = normalizedCode
+
+        val activeNameIfSwitching = currentRoom?.name?.takeIf { it.isNotBlank() } ?: currentRoom?.code
+        viewModelScope.launch {
+            try {
+                val activeServerUrl = try {
+                    com.example.FlinsApplication.instance?.let {
+                        com.example.data.repository.ServerConfigRepository.getInstance(it).activeServer.value.url
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
+                val candidates = listOfNotNull(
+                    activeServerUrl,
+                    com.example.data.repository.ServerConfigRepository.DEFAULT_ADMIN_BACKEND_URL,
+                    com.example.data.repository.ServerConfigRepository.DEFAULT_SERVER_URL
+                )
+                val result = invitePreviewFetcher(normalizedCode, candidates)
+                if (result.isSuccess) {
+                    val preview = result.getOrThrow()
+                    val errorMsg = when {
+                        preview.isLocked -> "Room is currently locked by the host."
+                        preview.participantCount >= preview.maxParticipants && preview.maxParticipants > 0 ->
+                            "Room is full (${preview.participantCount}/${preview.maxParticipants} listeners)."
+                        else -> null
+                    }
+                    if (errorMsg != null) {
+                        _joinErrorMessage.value = errorMsg
+                    } else {
+                        _joinErrorMessage.value = null
+                        closeJoinRoomSheet()
+                        _pendingRoomInvite.value = PendingRoomInviteUiState(
+                            code = preview.code.ifBlank { normalizedCode },
+                            preview = preview,
+                            isLoading = false,
+                            errorMessage = null,
+                            replacingActiveRoomName = activeNameIfSwitching
+                        )
+                    }
+                } else {
+                    val errorMsg = result.exceptionOrNull()?.message ?: "Room not found. Check the code and try again."
+                    _joinErrorMessage.value = errorMsg
+                }
+            } finally {
+                _isValidatingRoomCode.value = false
+            }
+        }
+    }
+
+    fun retryDeferredInviteIfAny() {
+        val pendingMsg = deferredLegacyNoticeBeforeSignIn ?: return
+        deferredLegacyNoticeBeforeSignIn = null
+        selectTab(MainTab.TOGETHER)
+        showUserMessage(pendingMsg)
+    }
+
+    fun confirmPendingRoomInvite() {
+        val pending = _pendingRoomInvite.value ?: return
+        if (pending.isLoading || !pending.errorMessage.isNullOrBlank()) return
+        _pendingRoomInvite.value = null
+        lastHandledInviteKey = null
+        viewModelScope.launch {
+            val currentRoom = activeRoom.value
+            if (currentRoom != null && !currentRoom.code.equals(pending.code, ignoreCase = true)) {
+                realtimeService.leaveRoom()
+            }
+            selectTab(MainTab.TOGETHER)
+            joinRoom(pending.code)
+        }
+    }
+
+    fun dismissPendingRoomInvite() {
+        _pendingRoomInvite.value = null
+        lastHandledInviteKey = null
+    }
+
     // Quick Mix filter on Home
     private val _selectedQuickMix = MutableStateFlow<String?>(null)
     val selectedQuickMix: StateFlow<String?> = _selectedQuickMix.asStateFlow()
@@ -195,8 +617,11 @@ class MainViewModel(
     private val _selectedSearchFilter = MutableStateFlow("All")
     val selectedSearchFilter: StateFlow<String> = _selectedSearchFilter.asStateFlow()
 
-    private val _recentSearches = MutableStateFlow(listOf("Arijit Singh", "The Weeknd", "Diljit Dosanjh", "Trending Hits"))
+    private val _recentSearches = MutableStateFlow<List<String>>(emptyList())
     val recentSearches: StateFlow<List<String>> = _recentSearches.asStateFlow()
+
+    private val _recentSearchItems = MutableStateFlow<List<com.example.data.repository.SearchHistoryItem>>(emptyList())
+    val recentSearchItems: StateFlow<List<com.example.data.repository.SearchHistoryItem>> = _recentSearchItems.asStateFlow()
 
     private val musicSource: com.example.service.MusicSource = com.example.service.FlinsMusicSource(repository)
     private val _searchResults = MutableStateFlow<List<Track>>(emptyList())
@@ -231,6 +656,12 @@ class MainViewModel(
 
     private val _isSyncingYtLibrary = MutableStateFlow(false)
     val isSyncingYtLibrary: StateFlow<Boolean> = _isSyncingYtLibrary.asStateFlow()
+
+    private val _librarySyncError = MutableStateFlow<String?>(null)
+    val librarySyncError: StateFlow<String?> = _librarySyncError.asStateFlow()
+
+    private val _preferredLibraryTab = MutableStateFlow("Liked Songs")
+    val preferredLibraryTab: StateFlow<String> = _preferredLibraryTab.asStateFlow()
 
     // Catalog & Repository Flows (Dynamic Live Feed + Catalog Fallback)
     val homeTracks: StateFlow<List<Track>> = repository.homeTracks
@@ -280,6 +711,12 @@ class MainViewModel(
         initialValue = emptySet()
     )
 
+    val likedTracks: StateFlow<List<Track>> = repository.likedTracks.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
     val recentlyPlayed: StateFlow<List<Track>> = repository.recentlyPlayedTracks.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -317,6 +754,24 @@ class MainViewModel(
     private var lastPeriodicSyncPosition: Long = 0L
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.currentUserId.collect { userId ->
+                val effectiveUser = userId.takeIf { it.isNotBlank() } ?: "default"
+                refreshRecentSearchesState(effectiveUser)
+            }
+        }
+        playbackService.setOnListeningTickListener { track, elapsedMs ->
+            recordListeningTick(track, elapsedMs)
+        }
+        playbackService.setOnTrackDurationResolvedListener { updatedTrack ->
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.updateTrackDurationIfUnknown(updatedTrack.id, updatedTrack.durationSeconds)
+            }
+        }
+        playbackService.setPersonalizedRecommendationProvider { seedTrack, existingQueueIds ->
+            personalizedAutoplayEngine.recommendNextTracks(seedTrack, existingQueueIds)
+        }
+
         realtimeService.onMemberJoinedListener = { _ ->
             if (activeRoom.value != null && realtimeService.isHost() && !isProcessingRemoteSync) {
                 syncRoomPlayback(action = "sync")
@@ -341,9 +796,13 @@ class MainViewModel(
             }
         }
 
+        var lastEmittedMemberStatus: com.example.model.MemberStatus? = null
+        var lastEmittedStatusRoomCode: String? = null
+
         viewModelScope.launch {
             playbackService.uiState.collect { state ->
-                if (activeRoom.value != null) {
+                val currentRoom = activeRoom.value
+                if (currentRoom != null) {
                     if (realtimeService.isHost() && state.isPlaying && !isProcessingRemoteSync) {
                         val currentPos = state.currentPositionMs
                         if (kotlin.math.abs(currentPos - lastPeriodicSyncPosition) >= 4000L) {
@@ -361,7 +820,16 @@ class MainViewModel(
                         com.example.service.PlayerStatus.ERROR, com.example.service.PlayerStatus.UNAVAILABLE -> com.example.model.MemberStatus.RECONNECTING
                         else -> com.example.model.MemberStatus.ONLINE
                     }
-                    realtimeService.updateMemberStatus(status)
+                    // Only emit player:status when member state or active room actually changes
+                    // (avoid flooding Socket.IO 20x/sec on every 50ms playback position tick).
+                    if (status != lastEmittedMemberStatus || currentRoom.code != lastEmittedStatusRoomCode) {
+                        lastEmittedMemberStatus = status
+                        lastEmittedStatusRoomCode = currentRoom.code
+                        realtimeService.updateMemberStatus(status)
+                    }
+                } else {
+                    lastEmittedMemberStatus = null
+                    lastEmittedStatusRoomCode = null
                 }
             }
         }
@@ -412,7 +880,7 @@ class MainViewModel(
                     album = "Shared",
                     albumId = "alb_together",
                     artwork = room.currentTrack?.artwork ?: "",
-                    durationSeconds = room.currentTrack?.durationSeconds ?: 180,
+                    durationSeconds = room.currentTrack?.durationSeconds ?: 0,
                     audioUrl = null
                 )
 
@@ -438,10 +906,10 @@ class MainViewModel(
         }
 
         // 3. Synchronize playback position
-        if (currentTrack != null) {
+        if (currentTrack != null && !realtimeService.isHost()) {
             val localPos = playbackService.uiState.value.currentPositionMs
             val drift = kotlin.math.abs(localPos - room.playbackPositionMs)
-            if (drift > 2000L) {
+            if (drift > 2500L) {
                 playbackService.seekTo(room.playbackPositionMs)
             }
         }
@@ -473,12 +941,20 @@ class MainViewModel(
             }
         }
 
-        // Restore saved YouTube Music accounts (SimpMusic pattern)
+        // Restore saved YouTube Music accounts (SimpMusic pattern) & repair any generic cached playlist titles
         com.example.FlinsApplication.instance?.let { app ->
             val accountManager = com.example.service.integrations.ytmusic.YtAccountManager.getInstance(app)
             _ytAccounts.value = accountManager.accounts.value
             _activeYtAccount.value = accountManager.activeAccount.value
         }
+        viewModelScope.launch {
+            repository.playlists.collect { list ->
+                if (list.any { !it.id.startsWith("pl_") && com.example.service.integrations.ytmusic.YtPlaylist.isGenericTitle(it.name) }) {
+                    repairGenericLibraryPlaylistTitlesIfNeeded()
+                }
+            }
+        }
+        repairGenericLibraryPlaylistTitlesIfNeeded()
 
         // Automatic synchronized lyrics background fetcher for active playback
         viewModelScope.launch {
@@ -501,27 +977,56 @@ class MainViewModel(
         }
     }
 
-    fun startRadio(track: Track) {
+    fun toggleFollowArtist(artist: Artist) {
+        val yt = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+        val currentlyFollowed = repository.libraryArtists.value.any {
+            it.id == artist.id || it.name.equals(artist.name, ignoreCase = true)
+        }
+        if (!yt.isUserAuthenticated()) {
+            showUserMessage("Sign in to YouTube Music in Settings to follow artists")
+            return
+        }
         viewModelScope.launch {
-            try {
-                showUserMessage("Starting YouTube Music radio for ${track.title}...")
-                val res = com.example.service.integrations.ytmusic.YtMusicService.getInstance().getRadioTracks(track.id)
-                val radioTracks = res.getOrNull()?.map { it.toTrack() } ?: emptyList()
-                if (radioTracks.isNotEmpty()) {
-                    repository.registerTracks(radioTracks)
-                    playbackService.playTrack(track, listOf(track) + radioTracks)
-                    showUserMessage("Radio started with ${radioTracks.size} similar tracks")
-                } else {
-                    playbackService.playTrack(track, listOf(track))
-                }
-            } catch (e: Exception) {
-                playbackService.playTrack(track, listOf(track))
+            val ok = repository.toggleSubscribeArtist(artist.id, currentlyFollowed, yt)
+            if (ok) {
+                repository.updateLibraryArtistState(artist, follow = !currentlyFollowed)
+                showUserMessage(if (!currentlyFollowed) "Following ${artist.name}" else "Unfollowed ${artist.name}")
+            } else {
+                showUserMessage("Unable to update artist subscription on YouTube Music")
+            }
+        }
+    }
+
+    fun toggleSaveAlbum(album: Album) {
+        val yt = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+        val currentlySaved = repository.libraryAlbums.value.any {
+            it.id == album.id || it.title.equals(album.title, ignoreCase = true)
+        }
+        if (!yt.isUserAuthenticated()) {
+            showUserMessage("Sign in to YouTube Music in Settings to save albums")
+            return
+        }
+        viewModelScope.launch {
+            val ok = repository.toggleSaveAlbum(album.id, currentlySaved, yt)
+            if (ok) {
+                repository.updateLibraryAlbumState(album, save = !currentlySaved)
+                showUserMessage(if (!currentlySaved) "Saved '${album.title}' to Library" else "Removed '${album.title}' from Library")
+            } else {
+                showUserMessage("Unable to update album in YouTube Music Library")
             }
         }
     }
 
     fun completeSplash() {
         _isSplashCompleted.value = true
+    }
+
+    fun openLikedSongs() {
+        _preferredLibraryTab.value = "Liked Songs"
+        selectTab(MainTab.LIBRARY)
+        if (_activeYtAccount.value != null && likedTracks.value.isEmpty()) {
+            syncYouTubeMusicLibrary()
+        }
     }
 
     fun selectTab(tab: MainTab) {
@@ -532,7 +1037,41 @@ class MainViewModel(
         _selectedPlaylistId.value = null
         _isImportPlaylistOpen.value = false
         _isSettingsOpen.value = false
+        _isEqualizerOpen.value = false
+        _isBrowseOpen.value = false
+        _isAnalyticsOpen.value = false
+        _isMonthlyRecapOpen.value = false
+        _isWrappedOpen.value = false
+        _isRecapHubOpen.value = false
+        _isReplayMixOpen.value = false
         _isAdminDashboardOpen.value = false
+        if (tab == MainTab.LIBRARY) {
+            repairGenericLibraryPlaylistTitlesIfNeeded()
+        }
+    }
+
+    private var lastGenericPlaylistRepairAtMs: Long = 0L
+
+    fun repairGenericLibraryPlaylistTitlesIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastGenericPlaylistRepairAtMs < 15_000L) return
+        val uid = repository.currentUserId.value
+        if (uid.isBlank()) return
+        val currentPlaylists = playlists.value
+        val needsRepair = currentPlaylists.isEmpty() || currentPlaylists.any {
+            !it.id.startsWith("pl_") &&
+                com.example.service.integrations.ytmusic.YtPlaylist.isGenericTitle(it.name)
+        }
+        if (!needsRepair) return
+        lastGenericPlaylistRepairAtMs = now
+        viewModelScope.launch {
+            try {
+                repository.repairGenericPlaylistTitles(
+                    ytMusicService = com.example.service.integrations.ytmusic.YtMusicService.getInstance(),
+                    userId = uid
+                )
+            } catch (_: Exception) {}
+        }
     }
 
     // Sub-Screen navigation
@@ -544,31 +1083,72 @@ class MainViewModel(
         _subScreenStack.update { it + SubScreenDestination.ArtistScreen(target) }
         _selectedArtist.value = target
         _isFullPlayerVisible.value = false
-        if (target.id.isNotBlank()) {
-            viewModelScope.launch {
-                val fullArtist = repository.fetchYtArtist(target.id, target.name)
-                if (fullArtist != null) {
-                    _selectedArtist.value = fullArtist
-                    _subScreenStack.update { stack ->
-                        stack.map { dest ->
-                            if (dest is SubScreenDestination.ArtistScreen &&
-                                (dest.artist.id == target.id || dest.artist.name.equals(target.name, ignoreCase = true))
-                            ) {
-                                SubScreenDestination.ArtistScreen(fullArtist)
-                            } else dest
+        artistLoadJob?.cancel()
+        if (target.id.isNotBlank() || target.name.isNotBlank()) {
+            val needsInitialFetch = target.tracks.isEmpty() && target.albums.isEmpty()
+            _isLoadingArtist.value = needsInitialFetch
+            artistLoadJob = viewModelScope.launch {
+                val startMs = android.os.SystemClock.elapsedRealtime()
+                try {
+                    var resolvedTarget = target
+                    if (target.id.isNotBlank()) {
+                        val summaryArtist = repository.fetchYtArtistSummary(target.id, target.name)
+                        if (summaryArtist != null) {
+                            resolvedTarget = summaryArtist
+                            applyUpdatedArtistToNav(target, summaryArtist)
+                            android.util.Log.d(
+                                "AnyfyPerf",
+                                "Artist summary loaded for '${summaryArtist.name}' in ${android.os.SystemClock.elapsedRealtime() - startMs}ms (tracks=${summaryArtist.tracks.size})"
+                            )
                         }
                     }
+                    val fullArtist = repository.fetchYtArtist(resolvedTarget.id, resolvedTarget.name)
+                    if (fullArtist != null) {
+                        applyUpdatedArtistToNav(resolvedTarget, fullArtist)
+                        android.util.Log.d(
+                            "AnyfyPerf",
+                            "Artist full loaded for '${fullArtist.name}' in ${android.os.SystemClock.elapsedRealtime() - startMs}ms (tracks=${fullArtist.tracks.size}, albums=${fullArtist.albums.size}, singles=${fullArtist.singles.size})"
+                        )
+                    }
+                } finally {
+                    _isLoadingArtist.value = false
                 }
+            }
+        } else {
+            _isLoadingArtist.value = false
+        }
+    }
+
+    private fun applyUpdatedArtistToNav(previous: Artist, updated: Artist) {
+        val currentSelected = _selectedArtist.value
+        if (currentSelected == null ||
+            currentSelected.id == previous.id ||
+            currentSelected.id == updated.id ||
+            currentSelected.name.equals(previous.name, ignoreCase = true)
+        ) {
+            _selectedArtist.value = updated
+        }
+        _subScreenStack.update { stack ->
+            stack.map { dest ->
+                if (dest is SubScreenDestination.ArtistScreen &&
+                    (dest.artist.id == previous.id ||
+                        dest.artist.id == updated.id ||
+                        dest.artist.name.equals(previous.name, ignoreCase = true))
+                ) {
+                    SubScreenDestination.ArtistScreen(updated)
+                } else dest
             }
         }
     }
 
     fun navigateToArtistByName(name: String, artistId: String = "") {
         if (name.isBlank()) return
+        val lowerName = name.trim().lowercase()
+        if (lowerName == "youtube music" || lowerName == "unknown artist") return
         _isFullPlayerVisible.value = false
         val allArtists = repository.artists
-        val existing = allArtists.find { it.name.equals(name, ignoreCase = true) }
-            ?: (if (artistId.isNotBlank()) allArtists.find { it.id == artistId } else null)
+        val existing = (if (artistId.isNotBlank() && !artistId.startsWith("art_")) allArtists.find { it.id == artistId } else null)
+            ?: allArtists.find { it.name.equals(name, ignoreCase = true) }
         val targetArtist = existing ?: Artist(
             id = if (artistId.isNotBlank()) artistId else "art_${name.lowercase().replace(" ", "_")}",
             name = name,
@@ -579,21 +1159,42 @@ class MainViewModel(
 
     private fun isGenericAlbumTitle(title: String): Boolean {
         val lower = title.trim().lowercase()
-        return lower.isBlank() || lower == "unknown album" || lower == "single" || lower == "ep" || lower == "album"
+        return lower.isBlank() || lower == "unknown album" || lower == "single" || lower == "ep" || lower == "album" || lower == "youtube stream"
+    }
+
+    private fun isPlaylistLikeId(id: String): Boolean {
+        val clean = id.trim()
+        return clean.startsWith("VL", ignoreCase = true) ||
+            clean.startsWith("PL", ignoreCase = true) ||
+            clean.startsWith("RD", ignoreCase = true)
     }
 
     fun navigateToAlbum(album: Album) {
         _isImportPlaylistOpen.value = false
+        if (isPlaylistLikeId(album.id)) {
+            navigateToPlaylist(
+                Playlist(
+                    id = album.id,
+                    name = album.title.ifBlank { "Playlist" },
+                    artwork = album.artwork
+                )
+            )
+            return
+        }
+        val hasRealAlbumId = album.id.startsWith("MPRE") || album.id.startsWith("OLAK")
+        if (isGenericAlbumTitle(album.title) && !hasRealAlbumId) {
+            return
+        }
         val cached = repository.getAlbumById(album.id)
             ?: (if (!isGenericAlbumTitle(album.title)) repository.albums.find { it.title.equals(album.title, ignoreCase = true) && (album.artist.isBlank() || it.artist.equals(album.artist, ignoreCase = true)) } else null)
         val isCachedValid = cached != null && cached.tracks.isNotEmpty() &&
-                            cached.title.isNotBlank() && cached.title != "Unknown Album" &&
-                            cached.artist.isNotBlank() && cached.artist != "Various Artists"
+            !isGenericAlbumTitle(cached.title) &&
+            cached.artist.isNotBlank() && cached.artist != "Various Artists"
         val target = if (isCachedValid) cached!! else album
         _subScreenStack.update { it + SubScreenDestination.AlbumScreen(target) }
         _selectedAlbum.value = target
         _isFullPlayerVisible.value = false
-        if (target.id.isNotBlank() || target.title.isNotBlank()) {
+        if (hasRealAlbumId || !isGenericAlbumTitle(target.title)) {
             viewModelScope.launch {
                 val fullAlbum = repository.fetchYtAlbum(target.id, target.title, fallbackAlbum = target)
                 if (fullAlbum != null) {
@@ -613,7 +1214,17 @@ class MainViewModel(
     }
 
     fun navigateToAlbumByTitle(title: String, artist: String = "", albumId: String = "") {
-        if (title.isBlank()) return
+        if (isPlaylistLikeId(albumId)) {
+            navigateToPlaylist(
+                Playlist(
+                    id = albumId,
+                    name = title.ifBlank { "Playlist" }
+                )
+            )
+            return
+        }
+        val hasRealAlbumId = albumId.startsWith("MPRE") || albumId.startsWith("OLAK")
+        if (title.isBlank() || (isGenericAlbumTitle(title) && !hasRealAlbumId)) return
         _isFullPlayerVisible.value = false
         val allAlbums = repository.albums
         val existing = (if (albumId.isNotBlank() && !albumId.startsWith("alb_")) allAlbums.find { it.id == albumId } else null)
@@ -635,8 +1246,14 @@ class MainViewModel(
         if (playlist.id.isNotBlank()) {
             viewModelScope.launch {
                 val fullPl = repository.fetchYtPlaylist(playlist.id, forceRefresh = true)
-                if (fullPl != null && _selectedPlaylistId.value == playlist.id) {
-                    _selectedPlaylistOverride.value = fullPl
+                if (fullPl != null) {
+                    val resolvedCount = maxOf(fullPl.trackCount, fullPl.trackIds.size)
+                    if (resolvedCount > 0) {
+                        updateBrowsePlaylistCount(fullPl.id, resolvedCount)
+                    }
+                    if (_selectedPlaylistId.value == playlist.id) {
+                        _selectedPlaylistOverride.value = fullPl
+                    }
                 }
             }
         }
@@ -645,9 +1262,15 @@ class MainViewModel(
     fun refreshPlaylist(playlistId: String) {
         viewModelScope.launch {
             val fullPl = repository.fetchYtPlaylist(playlistId, forceRefresh = true)
-            if (fullPl != null && _selectedPlaylistId.value == playlistId) {
-                _selectedPlaylistOverride.value = fullPl
-                showUserMessage("Playlist refreshed")
+            if (fullPl != null) {
+                val resolvedCount = maxOf(fullPl.trackCount, fullPl.trackIds.size)
+                if (resolvedCount > 0) {
+                    updateBrowsePlaylistCount(fullPl.id, resolvedCount)
+                }
+                if (_selectedPlaylistId.value == playlistId) {
+                    _selectedPlaylistOverride.value = fullPl
+                    showUserMessage("Playlist refreshed")
+                }
             }
         }
     }
@@ -670,6 +1293,12 @@ class MainViewModel(
 
     fun navigateBack() {
         when {
+            _isEqualizerOpen.value -> _isEqualizerOpen.value = false
+            _isWrappedOpen.value -> _isWrappedOpen.value = false
+            _isMonthlyRecapOpen.value -> _isMonthlyRecapOpen.value = false
+            _isAnalyticsOpen.value -> _isAnalyticsOpen.value = false
+            _isRecapHubOpen.value -> _isRecapHubOpen.value = false
+            _isReplayMixOpen.value -> _isReplayMixOpen.value = false
             _isFullPlayerVisible.value -> _isFullPlayerVisible.value = false
             _isAdminDashboardOpen.value -> _isAdminDashboardOpen.value = false
             _isSettingsOpen.value -> _isSettingsOpen.value = false
@@ -686,6 +1315,13 @@ class MainViewModel(
                 }
                 if (_selectedPlaylistId.value == null) {
                     _selectedPlaylistOverride.value = null
+                }
+            }
+            _isBrowseOpen.value -> {
+                if (_selectedBrowseCategory.value != null) {
+                    clearBrowseCategory()
+                } else {
+                    _isBrowseOpen.value = false
                 }
             }
             _selectedArtist.value != null -> _selectedArtist.value = null
@@ -802,10 +1438,185 @@ class MainViewModel(
     fun toggleAutoplay() = playbackService.toggleAutoplay()
     fun toggleRepeat() = playbackService.toggleRepeat()
     fun setPlaybackSpeed(speed: Float) = playbackService.setPlaybackSpeed(speed)
-    fun setSleepTimer(minutes: Int) = playbackService.setSleepTimer(minutes)
-    fun cancelSleepTimer() = playbackService.cancelSleepTimer()
+    fun setSleepTimer(minutes: Int) {
+        playbackService.setSleepTimer(minutes)
+        if (minutes > 0) showUserMessage("Sleep timer set for $minutes min")
+    }
+    fun setSleepTimerEndOfSong() {
+        playbackService.setSleepTimerEndOfSong()
+        showUserMessage("Playback will pause after this track")
+    }
+    fun cancelSleepTimer() {
+        playbackService.cancelSleepTimer()
+        showUserMessage("Sleep timer turned off")
+    }
     fun setSponsorBlockEnabled(enabled: Boolean) = playbackService.setSponsorBlockEnabled(enabled)
     fun openAudioEqualizer(context: Context) = playbackService.openAudioEqualizer(context)
+
+    fun selectAudioOutputDevice(context: Context, device: com.example.service.audio.AudioOutputDevice): Boolean {
+        return playbackService.selectAudioOutputDevice(device)
+    }
+
+    fun refreshAudioOutputDevices(context: Context) {
+        com.example.service.audio.AudioEffectsManager.getInstance(context).refreshOutputDevices()
+    }
+
+    fun openSystemMediaOutputPicker(context: Context): Boolean {
+        return com.example.service.audio.AudioEffectsManager.getInstance(context).openSystemMediaOutputPicker(context)
+    }
+    fun openEqualizer() {
+        _isFullPlayerVisible.value = false
+        _isEqualizerOpen.value = true
+    }
+    fun closeEqualizer() { _isEqualizerOpen.value = false }
+
+    fun openBrowse() {
+        _isBrowseOpen.value = true
+        if (_browseCharts.value.isEmpty() && _browseMoodSections.value.isEmpty()) {
+            loadBrowseHome(force = false)
+        }
+    }
+
+    fun closeBrowse() {
+        _isBrowseOpen.value = false
+        _selectedBrowseCategory.value = null
+        _browseCategoryShelves.value = emptyList()
+    }
+
+    fun clearBrowseCategory() {
+        _selectedBrowseCategory.value = null
+        _browseCategoryShelves.value = emptyList()
+    }
+
+    fun loadBrowseHome(force: Boolean = true) {
+        val currentCat = _selectedBrowseCategory.value
+        if (currentCat != null && force) {
+            openBrowseCategory(currentCat)
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingBrowse.value = true
+            try {
+                val yt = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+                val (rawCharts, rawMoods) = coroutineScope {
+                    val chartsDeferred = async { yt.getCharts().getOrNull() ?: emptyList() }
+                    val moodsDeferred = async { yt.getMoodsAndGenres().getOrNull() ?: emptyList() }
+                    chartsDeferred.await() to moodsDeferred.await()
+                }
+                val mappedCharts = mapBrowseShelves(rawCharts)
+                _browseCharts.value = mappedCharts
+                _browseMoodSections.value = rawMoods
+                enrichBrowsePlaylistCounts(mappedCharts, isCategory = false)
+            } catch (_: Exception) {
+                showUserMessage("Failed to load charts & moods")
+            } finally {
+                _isLoadingBrowse.value = false
+            }
+        }
+    }
+
+    fun openBrowseCategory(category: com.example.service.integrations.ytmusic.YtBrowseCategory) {
+        _selectedBrowseCategory.value = category
+        _browseCategoryShelves.value = emptyList()
+        viewModelScope.launch {
+            _isLoadingBrowse.value = true
+            try {
+                val yt = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+                val raw = yt.getBrowseCategory(category.browseId, category.params).getOrNull() ?: emptyList()
+                val mappedCategory = mapBrowseShelves(raw)
+                _browseCategoryShelves.value = mappedCategory
+                enrichBrowsePlaylistCounts(mappedCategory, isCategory = true)
+            } catch (_: Exception) {
+                showUserMessage("Failed to load ${category.title}")
+            } finally {
+                _isLoadingBrowse.value = false
+            }
+        }
+    }
+
+    private fun enrichBrowsePlaylistCounts(
+        shelves: List<com.example.ui.screens.browse.BrowseShelfUiModel>,
+        isCategory: Boolean
+    ) {
+        val missingIds = shelves
+            .flatMap { it.playlists }
+            .filter { maxOf(it.trackCount, it.trackIds.size) == 0 && it.id.isNotBlank() }
+            .map { it.id }
+            .distinct()
+            .take(24)
+        if (missingIds.isEmpty()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val gate = kotlinx.coroutines.sync.Semaphore(3)
+            missingIds.forEach { plId ->
+                launch {
+                    gate.acquire()
+                    try {
+                        val resolvedCount = repository.resolvePlaylistTrackCount(plId)
+                        if (resolvedCount != null && resolvedCount > 0) {
+                            updateBrowsePlaylistCount(plId, resolvedCount, targetCategoryOnly = isCategory)
+                        }
+                    } finally {
+                        gate.release()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateBrowsePlaylistCount(
+        playlistId: String,
+        count: Int,
+        targetCategoryOnly: Boolean? = null
+    ) {
+        if (count <= 0 || playlistId.isBlank()) return
+        val targetCanon = repository.canonicalPlaylistId(playlistId)
+        val updater: (List<com.example.ui.screens.browse.BrowseShelfUiModel>) -> List<com.example.ui.screens.browse.BrowseShelfUiModel> = { shelves ->
+            shelves.map { shelf ->
+                var changed = false
+                val updatedPlaylists = shelf.playlists.map { pl ->
+                    if (repository.canonicalPlaylistId(pl.id) == targetCanon && maxOf(pl.trackCount, pl.trackIds.size) < count) {
+                        changed = true
+                        pl.copy(trackCount = count)
+                    } else pl
+                }
+                if (changed) shelf.copy(playlists = updatedPlaylists) else shelf
+            }
+        }
+        if (targetCategoryOnly != true) {
+            _browseCharts.update(updater)
+        }
+        if (targetCategoryOnly != false) {
+            _browseCategoryShelves.update(updater)
+        }
+    }
+
+    private fun mapBrowseShelves(
+        raw: List<com.example.service.integrations.ytmusic.YtHomeShelf>
+    ): List<com.example.ui.screens.browse.BrowseShelfUiModel> {
+        val allTracks = mutableListOf<Track>()
+        val mapped = raw.map { shelf ->
+            val tracks = shelf.items.map { it.toTrack() }
+            allTracks.addAll(tracks)
+            com.example.ui.screens.browse.BrowseShelfUiModel(
+                title = shelf.title,
+                subtitle = shelf.subtitle,
+                tracks = tracks,
+                albums = shelf.albums.map { it.toAlbum() },
+                artists = shelf.artists.map { it.toArtist() },
+                playlists = shelf.playlists.map { ytPl ->
+                    val pl = ytPl.toPlaylist()
+                    val cachedCount = repository.getCachedPlaylistTrackCount(pl.id)
+                    val bestCount = maxOf(pl.trackCount, pl.trackIds.size, cachedCount)
+                    if (bestCount > pl.trackCount) pl.copy(trackCount = bestCount) else pl
+                }
+            )
+        }
+        if (allTracks.isNotEmpty()) {
+            repository.registerTracks(allTracks.distinctBy { it.id })
+        }
+        return mapped
+    }
     fun playNext(track: Track) {
         repository.registerTrack(track)
         playbackService.playNext(track)
@@ -815,6 +1626,39 @@ class MainViewModel(
         repository.registerTrack(track)
         playbackService.addToQueue(track)
         showUserMessage("Added to queue: ${track.title}")
+    }
+    fun addListToQueue(tracks: List<Track>, label: String = "tracks") {
+        if (tracks.isEmpty()) return
+        repository.registerTracks(tracks)
+        playbackService.addListToQueue(tracks)
+        showUserMessage("Added ${tracks.size} $label to queue")
+    }
+    fun playPlaylistNext(tracks: List<Track>, label: String = "tracks") {
+        if (tracks.isEmpty()) return
+        repository.registerTracks(tracks)
+        playbackService.playPlaylistNext(tracks)
+        showUserMessage("Playing ${tracks.size} $label next")
+    }
+    fun saveQueueAsPlaylist(name: String) {
+        val qTracks = playbackService.uiState.value.queue
+        if (qTracks.isEmpty() || name.isBlank()) return
+        viewModelScope.launch {
+            showUserMessage("Saving queue as '$name'...")
+            repository.persistTracksMetadata(qTracks)
+            val res = repository.createPlaylistResult(
+                name = name.trim(),
+                description = "Saved from Anyfy queue",
+                artwork = qTracks.firstOrNull()?.displayArtwork ?: "",
+                privacyStatus = "PRIVATE",
+                initialTrackIds = qTracks.map { it.id }
+            )
+            if (res.isSuccess) {
+                showUserMessage("Saved playlist '${name.trim()}' (${qTracks.size} tracks)")
+                runCatching { repository.fetchUserPlaylists(forceRefresh = true) }
+            } else {
+                showUserMessage(res.exceptionOrNull()?.message ?: "Failed to save queue as playlist")
+            }
+        }
     }
     fun removeFromQueue(index: Int) = playbackService.removeFromQueue(index)
     fun reorderQueue(fromIndex: Int, toIndex: Int) = playbackService.reorderQueue(fromIndex, toIndex)
@@ -840,6 +1684,7 @@ class MainViewModel(
     fun closeCreateRoomSheet() { _isCreateRoomSheetVisible.value = false }
     fun openJoinRoomSheet() {
         _joinErrorMessage.value = null
+        _isValidatingRoomCode.value = false
         _isJoinRoomSheetVisible.value = true
     }
     fun closeJoinRoomSheet() { _isJoinRoomSheetVisible.value = false }
@@ -849,12 +1694,16 @@ class MainViewModel(
         repository.setCurrentUserId(userId)
         if (userId.isNullOrBlank()) {
             stopAndClearPlayback()
-        } else if (userId != previousUserId && userId.startsWith("yt_")) {
-            // New YouTube Music account signed in or switched!
-            // Automatically sync their YouTube Music cloud library (liked songs, playlists, history)
-            // and refresh the home music feed with personalized InnerTube recommendations.
-            syncYouTubeMusicLibrary()
-            refreshHomeFeed(force = true)
+        } else if (userId != previousUserId) {
+            if (userId.startsWith("yt_")) {
+                // New YouTube Music account signed in or switched!
+                // Automatically sync their YouTube Music cloud library (liked songs, playlists, history)
+                // and refresh the home music feed with personalized InnerTube recommendations.
+                syncYouTubeMusicLibrary()
+                refreshHomeFeed(force = true)
+            } else {
+                repairGenericLibraryPlaylistTitlesIfNeeded()
+            }
         }
     }
 
@@ -930,7 +1779,10 @@ class MainViewModel(
     // Like Action
     fun toggleLike(trackId: String) {
         viewModelScope.launch {
-            repository.toggleLike(trackId)
+            val res = repository.toggleLikeResult(trackId)
+            if (res.isFailure) {
+                showUserMessage(res.exceptionOrNull()?.message ?: "Failed to sync like with YouTube Music")
+            }
         }
     }
 
@@ -957,12 +1809,24 @@ class MainViewModel(
         }
     }
 
+    private fun syncSelectedPlaylistOverride(playlistId: String) {
+        val currentId = _selectedPlaylistId.value ?: return
+        if (currentId == playlistId || repository.canonicalPlaylistId(currentId) == repository.canonicalPlaylistId(playlistId)) {
+            _selectedPlaylistOverride.value = repository.getDynamicPlaylist(playlistId)
+                ?: _selectedPlaylistOverride.value
+        }
+    }
+
     fun renamePlaylist(playlistId: String, newName: String) {
         val trimmed = newName.trim()
-        if (trimmed.isBlank()) return
+        if (trimmed.isBlank()) {
+            showUserMessage("Playlist name cannot be empty")
+            return
+        }
         viewModelScope.launch {
             val result = repository.renamePlaylistResult(playlistId, trimmed)
             if (result.isSuccess) {
+                syncSelectedPlaylistOverride(playlistId)
                 showUserMessage("Renamed to '$trimmed'")
             } else {
                 val msg = result.exceptionOrNull()?.message ?: "Could not rename playlist"
@@ -973,10 +1837,14 @@ class MainViewModel(
 
     fun updatePlaylist(playlistId: String, name: String, description: String, artwork: String = "") {
         val trimmedName = name.trim()
-        if (trimmedName.isBlank()) return
+        if (trimmedName.isBlank()) {
+            showUserMessage("Playlist name cannot be empty")
+            return
+        }
         viewModelScope.launch {
             val result = repository.updatePlaylistResult(playlistId, trimmedName, description.trim(), artwork.trim())
             if (result.isSuccess) {
+                syncSelectedPlaylistOverride(playlistId)
                 showUserMessage("Playlist updated on YouTube Music")
             } else {
                 val msg = result.exceptionOrNull()?.message ?: "Could not update playlist"
@@ -990,7 +1858,9 @@ class MainViewModel(
             showUserMessage("Deleting playlist from YouTube Music...")
             val result = repository.deletePlaylistResult(playlistId)
             if (result.isSuccess) {
-                if (_selectedPlaylistId.value == playlistId) {
+                if (_selectedPlaylistId.value == playlistId ||
+                    repository.canonicalPlaylistId(_selectedPlaylistId.value.orEmpty()) == repository.canonicalPlaylistId(playlistId)
+                ) {
                     _selectedPlaylistId.value = null
                     _selectedPlaylistOverride.value = null
                     navigateBack()
@@ -1003,15 +1873,46 @@ class MainViewModel(
         }
     }
 
+    fun addPlaylistToLibrary(playlist: Playlist) {
+        viewModelScope.launch {
+            val result = repository.addPlaylistToLibraryResult(playlist)
+            if (result.isSuccess) {
+                syncSelectedPlaylistOverride(playlist.id)
+                showUserMessage("Added '${playlist.name}' to Library")
+            } else {
+                val msg = result.exceptionOrNull()?.message ?: "Could not add playlist to Library"
+                showUserMessage(msg)
+            }
+        }
+    }
+
+    fun removePlaylistFromLibrary(playlistId: String) {
+        viewModelScope.launch {
+            val result = repository.removePlaylistFromLibraryResult(playlistId)
+            if (result.isSuccess) {
+                syncSelectedPlaylistOverride(playlistId)
+                showUserMessage("Removed from Library")
+            } else {
+                val msg = result.exceptionOrNull()?.message ?: "Could not remove playlist from Library"
+                showUserMessage(msg)
+            }
+        }
+    }
+
     fun removeTrackFromPlaylist(playlistId: String, track: Track, position: Int? = null) {
         val pos = position ?: try {
             (selectedPlaylist.value?.takeIf { it.id == playlistId } ?: playlists.value.find { it.id == playlistId })
                 ?.trackIds?.indexOf(track.id)?.takeIf { it >= 0 } ?: 0
         } catch (_: Exception) { 0 }
 
-        _undoRemovalState.value = RemovedTrackInfo(playlistId, track, pos)
-        showUserMessage("Removing '${track.title}'...")
+        val targetPl = selectedPlaylist.value?.takeIf { it.id == playlistId }
+            ?: playlists.value.find { it.id == playlistId }
+        if (targetPl != null && !targetPl.isEditable) {
+            showUserMessage("Read-only playlist cannot be modified")
+            return
+        }
 
+        _undoRemovalState.value = RemovedTrackInfo(playlistId, track, pos)
         undoExpirationJob?.cancel()
         undoExpirationJob = viewModelScope.launch {
             kotlinx.coroutines.delay(5000L)
@@ -1019,12 +1920,21 @@ class MainViewModel(
                 _undoRemovalState.value = null
             }
         }
+        showUserMessage("Removing '${track.title}'...")
 
         viewModelScope.launch {
-            val result = repository.removeTrackFromPlaylistResult(playlistId, track.id)
+            val result = repository.removeTrackFromPlaylistResult(
+                playlistId = playlistId,
+                trackId = track.id,
+                userId = repository.currentUserId.value,
+                position = position
+            )
             if (result.isSuccess) {
+                syncSelectedPlaylistOverride(playlistId)
                 showUserMessage("Removed '${track.title}' from playlist")
             } else {
+                _undoRemovalState.value = null
+                undoExpirationJob?.cancel()
                 val msg = result.exceptionOrNull()?.message ?: "Could not remove song"
                 showUserMessage(msg)
             }
@@ -1038,6 +1948,7 @@ class MainViewModel(
             _undoRemovalState.value = null
             undoExpirationJob?.cancel()
             if (result.isSuccess) {
+                syncSelectedPlaylistOverride(playlistId)
                 val count = trackIds.size
                 showUserMessage("Removed $count ${if (count == 1) "song" else "songs"} from playlist")
             } else {
@@ -1049,7 +1960,47 @@ class MainViewModel(
 
     fun reorderPlaylistTracks(playlistId: String, trackIds: List<String>) {
         viewModelScope.launch {
-            repository.reorderPlaylistTracks(playlistId, trackIds)
+            val result = repository.reorderPlaylistTracks(
+                playlistId = playlistId,
+                trackIds = trackIds,
+                ytMusicService = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+            )
+            syncSelectedPlaylistOverride(playlistId)
+            if (result.isFailure) {
+                val msg = result.exceptionOrNull()?.message ?: "Could not reorder playlist on YouTube Music"
+                showUserMessage(msg)
+            }
+        }
+    }
+
+    suspend fun searchTracksForPicker(query: String): List<Track> {
+        val clean = query.trim()
+        if (clean.length < 2) return emptyList()
+        return try {
+            val yt = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+            val tracks = yt.searchTracks(clean).getOrNull()?.map { it.toTrack() } ?: emptyList()
+            if (tracks.isNotEmpty()) repository.registerTracks(tracks)
+            tracks
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun syncLocalPlaylistToYouTube(playlistId: String) {
+        viewModelScope.launch {
+            showUserMessage("Syncing playlist to YouTube Music...")
+            val yt = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+            val res = repository.syncLocalPlaylistToYouTubeMusic(playlistId, ytMusicService = yt)
+            if (res.isSuccess) {
+                val remoteId = res.getOrThrow()
+                if (_selectedPlaylistId.value == playlistId) {
+                    _selectedPlaylistId.value = remoteId
+                }
+                runCatching { repository.fetchUserPlaylists(forceRefresh = true) }
+                showUserMessage("Playlist synced to YouTube Music")
+            } else {
+                showUserMessage(res.exceptionOrNull()?.message ?: "Failed to sync playlist")
+            }
         }
     }
 
@@ -1064,6 +2015,7 @@ class MainViewModel(
         viewModelScope.launch {
             val restored = repository.restoreTrackToPlaylist(info.playlistId, info.track, info.position)
             if (restored) {
+                syncSelectedPlaylistOverride(info.playlistId)
                 showUserMessage("Restored '${info.track.title}'")
             } else {
                 showUserMessage("Could not restore song")
@@ -1098,9 +2050,11 @@ class MainViewModel(
             showUserMessage("Adding to $plName...")
             val result = repository.addTrackToPlaylistResult(playlistId, track)
             if (result.isSuccess) {
+                syncSelectedPlaylistOverride(playlistId)
                 showUserMessage("Added to $plName")
                 try {
                     repository.fetchUserPlaylists(forceRefresh = true)
+                    syncSelectedPlaylistOverride(playlistId)
                 } catch (_: Exception) {}
             } else {
                 val err = result.exceptionOrNull()
@@ -1125,9 +2079,11 @@ class MainViewModel(
                 showUserMessage("Adding to $plName...")
                 val result = repository.addTrackToPlaylistResult(playlistId, trackId)
                 if (result.isSuccess) {
+                    syncSelectedPlaylistOverride(playlistId)
                     showUserMessage("Added to $plName")
                     try {
                         repository.fetchUserPlaylists(forceRefresh = true)
+                        syncSelectedPlaylistOverride(playlistId)
                     } catch (_: Exception) {}
                 } else {
                     val err = result.exceptionOrNull()
@@ -1329,23 +2285,38 @@ class MainViewModel(
         setSearchSort(SearchSortOrder.fromLabel(sortLabel))
     }
 
-    fun addRecentSearch(query: String) {
+    private fun refreshRecentSearchesState(userId: String) {
+        val items = runCatching { searchHistoryRepository.getRecentSearchItems(userId) }.getOrDefault(emptyList())
+        _recentSearchItems.value = items
+        _recentSearches.value = items.map { it.query }
+    }
+
+    fun addRecentSearch(query: String, category: String = _selectedSearchFilter.value) {
         if (query.isNotBlank()) {
             val userId = repository.currentUserId.value.takeIf { it.isNotBlank() } ?: "default"
-            searchHistoryRepository.addRecentSearch(userId, query)
-            _recentSearches.value = searchHistoryRepository.getRecentSearches(userId)
+            searchHistoryRepository.addRecentSearch(userId, query, category)
+            refreshRecentSearchesState(userId)
         }
+    }
+
+    fun selectRecentSearchItem(item: com.example.data.repository.SearchHistoryItem) {
+        val validFilters = setOf("All", "Songs", "Videos", "Artists", "Albums", "Playlists")
+        if (item.category in validFilters) {
+            _selectedSearchFilter.value = item.category
+        }
+        onSearchQueryChanged(item.query)
     }
 
     fun removeRecentSearch(query: String) {
         val userId = repository.currentUserId.value.takeIf { it.isNotBlank() } ?: "default"
         searchHistoryRepository.removeRecentSearch(userId, query)
-        _recentSearches.value = searchHistoryRepository.getRecentSearches(userId)
+        refreshRecentSearchesState(userId)
     }
 
     fun clearRecentSearches() {
         val userId = repository.currentUserId.value.takeIf { it.isNotBlank() } ?: "default"
         searchHistoryRepository.clearRecentSearches(userId)
+        _recentSearchItems.value = emptyList()
         _recentSearches.value = emptyList()
     }
 
@@ -1431,20 +2402,30 @@ class MainViewModel(
         if (_isSyncingYtLibrary.value) return
         viewModelScope.launch {
             _isSyncingYtLibrary.value = true
+            _librarySyncError.value = null
             try {
                 val service = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
-                val targetUserId = repository.currentUserId.value.takeIf { it.isNotBlank() } ?: return@launch
+                val targetUserId = repository.currentUserId.value.takeIf { it.isNotBlank() } ?: run {
+                    _librarySyncError.value = "Sign in to sync your YouTube Music library"
+                    return@launch
+                }
                 val result = repository.syncYouTubeMusicLibrary(service, targetUserId)
                 if (result.isSuccess) {
                     val count = result.getOrNull() ?: 0
                     if (count > 0) {
-                        showUserMessage("Synced $count tracks from YouTube Music")
+                        showUserMessage("Synced $count items from YouTube Music")
                     } else {
                         showUserMessage("YouTube Music library up to date")
                     }
+                } else {
+                    val msg = result.exceptionOrNull()?.message ?: "Failed to sync YouTube Music library"
+                    _librarySyncError.value = msg
+                    showUserMessage(msg)
                 }
             } catch (e: Exception) {
-                android.util.Log.w("MainViewModel", "syncYouTubeMusicLibrary failed: ${e.message}")
+                val msg = e.message ?: "YouTube Music sync failed"
+                _librarySyncError.value = msg
+                android.util.Log.w("MainViewModel", "syncYouTubeMusicLibrary failed: $msg")
             } finally {
                 _isSyncingYtLibrary.value = false
             }
@@ -1673,6 +2654,21 @@ class MainViewModel(
 
     // Settings Navigation & Preferences
     fun openAdminDashboard() {
+        val account = _activeYtAccount.value
+        val authorized = AdminDashboardViewModel.isAccountAdmin(account)
+        if (!authorized) {
+            android.util.Log.w(
+                "AdminAudit",
+                "Rejected admin dashboard access for id=${account?.id ?: "none"} handleOrEmail=${account?.email ?: "none"}"
+            )
+            _isAdminDashboardOpen.value = false
+            showUserMessage("Admin access requires an authorized verified account")
+            return
+        }
+        android.util.Log.i(
+            "AdminAudit",
+            "Granted admin dashboard access for id=${account?.id} handleOrEmail=${account?.email}"
+        )
         _isImportPlaylistOpen.value = false
         _isAdminDashboardOpen.value = true
     }
@@ -1696,7 +2692,464 @@ class MainViewModel(
         }
     }
 
-    fun clearAppCache() {
+    fun updateActiveTrackLyrics(trackId: String, lines: List<com.example.model.LyricsLine>) {
+        playbackService.updateCurrentTrackLyrics(trackId, lines)
+        showUserMessage("Updated track lyrics")
+    }
+
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun clearAppCache(context: Context? = null) {
         repository.clearCache()
+        if (context != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { com.example.service.cache.StreamUrlDiskCache.getInstance(context).clear() }
+                runCatching {
+                    java.io.File(context.cacheDir, "lyrics_cache").deleteRecursively()
+                    java.io.File(context.cacheDir, "shares").deleteRecursively()
+                    java.io.File(context.cacheDir, "autoeq_index.md").delete()
+                }
+                runCatching {
+                    com.example.service.cache.AudioCacheManager.release()
+                    java.io.File(context.cacheDir, "media3_audio_cache").deleteRecursively()
+                }
+                runCatching {
+                    val loader = coil.Coil.imageLoader(context)
+                    loader.memoryCache?.clear()
+                    loader.diskCache?.clear()
+                }
+            }
+        }
+    }
+
+    // --- Real Listening Telemetry, Analytics, Monthly Recap & Yearly Wrapped ---
+
+    private fun recordListeningTick(track: Track, elapsedMs: Long) {
+        val safeElapsedMs = elapsedMs.coerceIn(0L, 2_000L)
+        if (safeElapsedMs <= 0L || track.id.isBlank()) return
+        val uid = repository.currentUserId.value.ifBlank { "guest_local" }
+        var toFlush: Triple<String, Track, Pair<Long, Long>>? = null
+        synchronized(sessionLock) {
+            if (activeTelemetryTrack?.id != track.id || activeTelemetryUserId != uid) {
+                val prev = activeTelemetryTrack
+                if (prev != null && activeTelemetryListenedMs >= 10_000L && activeTelemetryUserId.isNotBlank()) {
+                    toFlush = Triple(activeTelemetryUserId, prev, activeTelemetryStartMs to activeTelemetryListenedMs)
+                }
+                activeTelemetryTrack = track
+                activeTelemetryStartMs = System.currentTimeMillis()
+                activeTelemetryListenedMs = safeElapsedMs
+                activeTelemetryUserId = uid
+            } else {
+                activeTelemetryTrack = track
+                activeTelemetryListenedMs += safeElapsedMs
+            }
+        }
+        toFlush?.let { (u, tr, timing) ->
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    analyticsRepository.recordListeningSession(u, tr, timing.first, timing.second)
+                }
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        flushActiveTelemetrySnapshot()
+    }
+
+    private fun flushActiveTelemetrySnapshot() {
+        var toFlush: Triple<String, Track, Pair<Long, Long>>? = null
+        synchronized(sessionLock) {
+            val prev = activeTelemetryTrack
+            if (prev != null && activeTelemetryListenedMs >= 10_000L && activeTelemetryUserId.isNotBlank()) {
+                toFlush = Triple(activeTelemetryUserId, prev, activeTelemetryStartMs to activeTelemetryListenedMs)
+            }
+        }
+        toFlush?.let { (u, tr, timing) ->
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { analyticsRepository.recordListeningSession(u, tr, timing.first, timing.second) }
+            }
+        }
+    }
+
+    private fun effectiveAnalyticsUserId(): String = repository.currentUserId.value.ifBlank { "guest_local" }
+
+    private fun enrichSongStats(
+        stats: List<com.example.service.analytics.RankedItemStat>,
+        knownTracksById: Map<String, Track>
+    ): List<com.example.service.analytics.RankedItemStat> = stats.map { s ->
+        if (s.artwork.isNotBlank()) s else s.copy(artwork = knownTracksById[s.id]?.displayArtwork.orEmpty())
+    }
+
+    private fun enrichArtistStats(
+        stats: List<com.example.service.analytics.RankedItemStat>,
+        knownArtists: List<Artist>
+    ): List<com.example.service.analytics.RankedItemStat> = stats.map { s ->
+        // Never substitute track cover artwork onto artists when no verified artist portrait exists
+        val portrait = repository.getArtistById(s.id)?.displayArtwork?.takeIf { it.isNotBlank() }
+            ?: knownArtists.find {
+                (s.id.isNotBlank() && !s.id.startsWith("art_") && it.id == s.id) ||
+                    it.name.equals(s.title, ignoreCase = true)
+            }?.displayArtwork?.takeIf { it.isNotBlank() }
+            ?: ""
+        if (portrait.isNotBlank()) s.copy(artwork = portrait) else s.copy(artwork = "")
+    }
+
+    private fun enrichAlbumStats(
+        stats: List<com.example.service.analytics.RankedItemStat>,
+        knownAlbums: List<Album>
+    ): List<com.example.service.analytics.RankedItemStat> = stats.map { s ->
+        if (s.artwork.isNotBlank()) {
+            s
+        } else {
+            val albumArt = repository.getAlbumById(s.id)?.displayArtwork?.takeIf { it.isNotBlank() }
+                ?: knownAlbums.find {
+                    it.id == s.id || it.title.equals(s.title, ignoreCase = true)
+                }?.displayArtwork?.takeIf { it.isNotBlank() }
+                ?: ""
+            s.copy(artwork = albumArt)
+        }
+    }
+
+    fun refreshAnalyticsReports() {
+        flushActiveTelemetrySnapshot()
+        viewModelScope.launch(Dispatchers.IO) {
+            val uid = effectiveAnalyticsUserId()
+            val events = runCatching { analyticsRepository.getAllEvents(uid) }.getOrDefault(emptyList())
+            val curRange = _analyticsRange.value
+            val (ry, rm) = _recapYearMonth.value
+            val nowYear = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+
+            val knownTracksById = repository.getAllKnownTracks().associateBy { it.id }
+            val knownArtists = repository.artists
+            val knownAlbums = repository.albums
+
+            val rawAnalytics = com.example.service.analytics.AnalyticsEngine.buildAnalyticsReport(events, curRange)
+            _analyticsReport.value = rawAnalytics.copy(
+                topSongs = enrichSongStats(rawAnalytics.topSongs, knownTracksById),
+                topArtists = enrichArtistStats(rawAnalytics.topArtists, knownArtists),
+                topAlbums = enrichAlbumStats(rawAnalytics.topAlbums, knownAlbums)
+            )
+
+            val rawRecap = com.example.service.analytics.AnalyticsEngine.buildMonthlyRecap(events, ry, rm)
+            val ytHistory = if (_isMonthlyRecapOpen.value && _activeYtAccount.value != null) {
+                runCatching {
+                    com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+                        .getUserHistory()
+                        .getOrNull()
+                        .orEmpty()
+                        .map { it.toTrack() }
+                }.getOrDefault(emptyList())
+            } else {
+                _monthlyRecapReport.value.ytHistoryTracks
+            }
+            _monthlyRecapReport.value = rawRecap.copy(
+                topTracks = enrichSongStats(rawRecap.topTracks, knownTracksById),
+                topArtists = enrichArtistStats(rawRecap.topArtists, knownArtists),
+                topAlbums = enrichAlbumStats(rawRecap.topAlbums, knownAlbums),
+                ytHistoryTracks = ytHistory
+            )
+
+            val rawWrapped = com.example.service.analytics.AnalyticsEngine.buildWrappedReport(events, _wrappedYear.value)
+            val wSongs = enrichSongStats(rawWrapped.topSongs, knownTracksById)
+            val wArtists = enrichArtistStats(rawWrapped.topArtists, knownArtists)
+            val wAlbums = enrichAlbumStats(rawWrapped.topAlbums, knownAlbums)
+            _wrappedReport.value = rawWrapped.copy(
+                topSongs = wSongs,
+                topArtists = wArtists,
+                topArtist = wArtists.firstOrNull(),
+                topAlbums = wAlbums,
+                topAlbum = wAlbums.firstOrNull()
+            )
+
+            val rawHub = com.example.service.analytics.AnalyticsEngine.buildRecapHubSummary(events)
+            val hubOverall = rawHub.overallReport.copy(
+                topSongs = enrichSongStats(rawHub.overallReport.topSongs, knownTracksById),
+                topArtists = enrichArtistStats(rawHub.overallReport.topArtists, knownArtists),
+                topAlbums = enrichAlbumStats(rawHub.overallReport.topAlbums, knownAlbums)
+            )
+            _recapHubSummary.value = rawHub.copy(
+                overallReport = hubOverall,
+                recentlyDiscovered = enrichSongStats(rawHub.recentlyDiscovered, knownTracksById)
+            )
+        }
+    }
+
+    fun openRecapHub() {
+        _isRecapHubOpen.value = true
+        refreshAnalyticsReports()
+    }
+
+    fun closeRecapHub() {
+        _isRecapHubOpen.value = false
+    }
+
+    fun openMonthlyRecapFor(year: Int, monthZeroBased: Int) {
+        _recapYearMonth.value = year to monthZeroBased
+        openMonthlyRecap()
+    }
+
+    fun openWrappedFor(year: Int) {
+        _wrappedYear.value = year
+        openWrapped()
+    }
+
+    fun openLikedSongsPlaylist() {
+        _isImportPlaylistOpen.value = false
+        _subScreenStack.update { it + SubScreenDestination.PlaylistScreen("liked_songs_virtual") }
+        _isFullPlayerVisible.value = false
+    }
+
+    fun openAnalytics() {
+        _isAnalyticsOpen.value = true
+        refreshAnalyticsReports()
+    }
+
+    fun closeAnalytics() { _isAnalyticsOpen.value = false }
+
+    fun setAnalyticsRange(range: com.example.service.analytics.AnalyticsRange) {
+        _analyticsRange.value = range
+        refreshAnalyticsReports()
+    }
+
+    fun openMonthlyRecap() {
+        _isMonthlyRecapOpen.value = true
+        refreshAnalyticsReports()
+    }
+
+    fun closeMonthlyRecap() { _isMonthlyRecapOpen.value = false }
+
+    fun stepRecapMonth(deltaMonths: Int) {
+        val (yr, mo) = _recapYearMonth.value
+        val cal = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.YEAR, yr)
+            set(java.util.Calendar.MONTH, mo)
+            add(java.util.Calendar.MONTH, deltaMonths)
+        }
+        _recapYearMonth.value = cal.get(java.util.Calendar.YEAR) to cal.get(java.util.Calendar.MONTH)
+        refreshAnalyticsReports()
+    }
+
+    fun playRecapPlaylist(shuffle: Boolean) {
+        val stats = _monthlyRecapReport.value.topTracks
+        if (stats.isEmpty()) return
+        val known = repository.getAllKnownTracks().associateBy { it.id }
+        val resolved = stats.map { s ->
+            known[s.id] ?: Track(id = s.id, title = s.title, artist = s.subtitle, artwork = s.artwork, durationSeconds = 0)
+        }
+        val queue = if (shuffle) resolved.shuffled() else resolved
+        if (queue.isNotEmpty()) {
+            repository.registerTracks(queue)
+            playbackService.playTrack(queue.first(), queue)
+        }
+    }
+
+    fun openSongDetails(trackId: String) {
+        if (trackId.isBlank()) return
+        val known = repository.getTrackById(trackId) ?: repository.getAllKnownTracks().find { it.id == trackId }
+        val stat = (
+            _monthlyRecapReport.value.topTracks +
+            _wrappedReport.value.topSongs +
+            _analyticsReport.value.topSongs +
+            _recapHubSummary.value.overallReport.topSongs +
+            _recapHubSummary.value.recentlyDiscovered
+        ).find { it.id == trackId }
+        val target = known ?: stat?.let {
+            Track(id = it.id, title = it.title, artist = it.subtitle, artwork = it.artwork, durationSeconds = 0)
+        } ?: _monthlyRecapReport.value.ytHistoryTracks.find { it.id == trackId }
+        _activeSongDetails.value = target
+    }
+
+    fun closeSongDetails() {
+        _activeSongDetails.value = null
+    }
+
+    fun playStatTrack(trackId: String) {
+        if (trackId.isBlank()) return
+        val known = repository.getAllKnownTracks().find { it.id == trackId }
+        val stat = (
+            _monthlyRecapReport.value.topTracks +
+            _wrappedReport.value.topSongs +
+            _analyticsReport.value.topSongs +
+            _recapHubSummary.value.overallReport.topSongs +
+            _recapHubSummary.value.recentlyDiscovered
+        ).find { it.id == trackId }
+        val target = known ?: stat?.let {
+            Track(id = it.id, title = it.title, artist = it.subtitle, artwork = it.artwork, durationSeconds = 0)
+        } ?: return
+        repository.registerTracks(listOf(target))
+        playbackService.playTrack(target, listOf(target))
+    }
+
+    fun saveRecapAsPlaylist() {
+        val recap = _monthlyRecapReport.value
+        if (recap.topTracks.isEmpty()) return
+        val trackIds = recap.topTracks.map { it.id }
+        viewModelScope.launch {
+            val res = repository.createPlaylistResult(
+                name = "${recap.monthLabel} Recap",
+                description = "Top tracks from ${recap.monthLabel} on Anyfy",
+                artwork = recap.topTracks.firstOrNull()?.artwork ?: "",
+                privacyStatus = "PRIVATE",
+                initialTrackIds = trackIds
+            )
+            if (res.isSuccess) {
+                showUserMessage("Saved '${recap.monthLabel} Recap' playlist")
+                runCatching { repository.fetchUserPlaylists(forceRefresh = true) }
+            } else {
+                showUserMessage(res.exceptionOrNull()?.message ?: "Failed to save Recap playlist")
+            }
+        }
+    }
+
+    fun openWrapped() {
+        _isWrappedOpen.value = true
+        refreshAnalyticsReports()
+    }
+
+    fun closeWrapped() { _isWrappedOpen.value = false }
+
+    fun shareListeningReceipt(context: Context) {
+        val report = _analyticsReport.value
+        if (report.totalPlays == 0) {
+            showUserMessage("Listen to some tracks first to generate your receipt")
+            return
+        }
+        val bmp = com.example.ui.screens.analytics.ReceiptBitmapExporter.renderReceiptBitmap(report, userProfile.value.name)
+        val ok = com.example.ui.screens.analytics.ReceiptBitmapExporter.shareBitmap(
+            context = context,
+            bitmap = bmp,
+            filename = "anyfy_listening_receipt.png",
+            title = "Share Anyfy Listening Receipt"
+        )
+        if (!ok) showUserMessage("Unable to share listening receipt")
+    }
+
+    fun shareWrappedCard(context: Context, slideIndex: Int? = null, slideKind: String? = null) {
+        val report = _wrappedReport.value
+        if (!report.hasEnoughData) return
+        val userName = userProfile.value.name
+        viewModelScope.launch {
+            val bmp = com.example.ui.screens.analytics.ReceiptBitmapExporter.renderWrappedCardWithArtworkBitmap(
+                context = context,
+                report = report,
+                userName = userName,
+                slideKind = slideKind,
+                slideIndex = slideIndex
+            )
+            val suffix = if (slideIndex != null) "_slide${slideIndex + 1}" else ""
+            val ok = com.example.ui.screens.analytics.ReceiptBitmapExporter.shareBitmap(
+                context = context,
+                bitmap = bmp,
+                filename = "anyfy_wrapped_${report.year}${suffix}.png",
+                title = "Share Anyfy Wrapped ${report.year}"
+            )
+            if (!ok) showUserMessage("Unable to share Wrapped card")
+        }
+    }
+
+    fun shareMonthlyRecapCard(context: Context) {
+        val recap = _monthlyRecapReport.value
+        if (recap.totalPlays == 0) {
+            showUserMessage("No listening history for ${recap.monthLabel}")
+            return
+        }
+        val bmp = com.example.ui.screens.analytics.ReceiptBitmapExporter.renderMonthlyRecapBitmap(
+            recap = recap,
+            userName = userProfile.value.name
+        )
+        val ok = com.example.ui.screens.analytics.ReceiptBitmapExporter.shareBitmap(
+            context = context,
+            bitmap = bmp,
+            filename = "anyfy_recap_${recap.year}_${recap.monthZeroBased + 1}.png",
+            title = "Share ${recap.monthLabel} Recap"
+        )
+        if (!ok) showUserMessage("Unable to share Monthly Recap")
+    }
+
+    fun clearAnalyticsOlderThanDays(days: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val removed = analyticsRepository.pruneOlderThanDays(effectiveAnalyticsUserId(), days)
+            refreshAnalyticsReports()
+            showUserMessage("Removed $removed older listening events")
+        }
+    }
+
+    fun clearAllAnalytics() {
+        viewModelScope.launch(Dispatchers.IO) {
+            analyticsRepository.clearAllHistory(effectiveAnalyticsUserId())
+            synchronized(sessionLock) {
+                activeTelemetryTrack = null
+                activeTelemetryListenedMs = 0L
+            }
+            refreshAnalyticsReports()
+            showUserMessage("Cleared listening analytics history")
+        }
+    }
+
+    // --- Replay Mix Controls ---
+
+    fun openReplayMix() {
+        _isReplayMixOpen.value = true
+        loadReplayMix(enrichRemote = false)
+    }
+
+    fun closeReplayMix() {
+        _isReplayMixOpen.value = false
+    }
+
+    fun selectReplayVariant(variant: com.example.service.mix.ReplayMixVariant) {
+        _selectedReplayVariant.value = variant
+        loadReplayMix(enrichRemote = false)
+    }
+
+    fun refreshReplayMix() {
+        loadReplayMix(enrichRemote = true)
+    }
+
+    private fun loadReplayMix(enrichRemote: Boolean) {
+        flushActiveTelemetrySnapshot()
+        viewModelScope.launch(Dispatchers.IO) {
+            _isRefreshingReplayMix.value = true
+            try {
+                val uid = effectiveAnalyticsUserId()
+                val events = runCatching { analyticsRepository.getAllEvents(uid) }.getOrDefault(emptyList())
+                val knownList = repository.getAllKnownTracks()
+                val knownMap = knownList.associateBy { it.id }
+                val likedIdsSet = likedTrackIds.value
+                val liked = knownList.filter { likedIdsSet.contains(it.id) }
+                val base = com.example.service.mix.ReplayMixEngine.generateFromHistory(
+                    events = events,
+                    recentlyPlayed = recentlyPlayed.value,
+                    likedTracks = liked,
+                    knownTracksById = knownMap,
+                    variant = _selectedReplayVariant.value
+                )
+                val finalMix = if (enrichRemote && base.tracks.isNotEmpty()) {
+                    com.example.service.mix.ReplayMixEngine.enrichWithRelatedTracks(
+                        baseResult = base,
+                        ytMusicService = com.example.service.integrations.ytmusic.YtMusicService.getInstance()
+                    )
+                } else base
+                if (finalMix.tracks.isNotEmpty()) {
+                    repository.registerTracks(finalMix.tracks)
+                }
+                _replayMixResult.value = finalMix
+            } finally {
+                _isRefreshingReplayMix.value = false
+            }
+        }
+    }
+
+    fun playReplayMix(shuffle: Boolean) {
+        val list = _replayMixResult.value.tracks
+        if (list.isEmpty()) return
+        val q = if (shuffle) list.shuffled() else list
+        playbackService.playTrack(q.first(), q)
+    }
+
+    fun addReplayMixToQueue() {
+        val list = _replayMixResult.value.tracks
+        if (list.isEmpty()) return
+        addListToQueue(list, "Replay Mix tracks")
     }
 }

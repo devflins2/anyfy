@@ -22,20 +22,28 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Logout
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,29 +53,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.model.Album
 import com.example.model.Artist
 import com.example.model.Playlist
+import com.example.model.PlaylistSourceType
 import com.example.model.Track
-import com.example.ui.components.AlbumCard
-import com.example.ui.components.ArtistCard
 import com.example.ui.components.EmptyState
-import com.example.ui.components.GlassButton
-import com.example.ui.components.GlassButtonVariant
-import com.example.ui.components.GlassCard
 import com.example.ui.components.GlassIconButton
-import com.example.ui.components.PlaylistCard
-import com.example.ui.components.SectionHeader
-import com.example.ui.components.SongRow
-import com.example.ui.theme.FlinsCyan
 import com.example.ui.theme.FlinsDarkBg
 import com.example.ui.theme.FlinsError
-import com.example.ui.theme.FlinsPink
 import com.example.ui.theme.FlinsTheme
-import com.example.ui.theme.FlinsViolet
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     likedTrackIds: Set<String>,
@@ -88,18 +91,83 @@ fun LibraryScreen(
     onDeletePlaylist: (String) -> Unit,
     onSignOut: () -> Unit = {},
     onOpenSettingsClick: () -> Unit = {},
+    onOpenSearchClick: () -> Unit = {},
+    onOpenLikedSongs: () -> Unit = {},
+    onOpenRecapHub: () -> Unit = {},
+    likedTracksOrdered: List<Track> = emptyList(),
+    preferredCategory: String? = null,
+    isSyncingLibrary: Boolean = false,
+    syncErrorMessage: String? = null,
+    isYtAuthenticated: Boolean = false,
+    onRefreshLibrarySync: () -> Unit = {},
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 140.dp,
     modifier: Modifier = Modifier
 ) {
-    val libraryTabs = listOf("Liked Songs", "Playlists", "Albums", "Artists", "Downloads", "Recently Played")
-    var selectedCategory by remember { mutableStateOf("Liked Songs") }
-
-    val likedTracks = remember(likedTrackIds, allTracks) {
-        allTracks.filter { likedTrackIds.contains(it.id) }
+    val libraryTabs = listOf("Playlists", "Albums", "Artists")
+    var selectedCategory by remember {
+        mutableStateOf(
+            when (preferredCategory) {
+                "Albums", "Artists", "Playlists" -> preferredCategory
+                else -> "Playlists"
+            }
+        )
+    }
+    LaunchedEffect(preferredCategory) {
+        if (preferredCategory in libraryTabs) {
+            selectedCategory = preferredCategory!!
+        }
     }
 
+    val sortOptions = listOf("Recently Added", "A–Z", "Most Played")
+    var sortOrder by remember { mutableStateOf("Recently Added") }
+    var showAddMenuSheet by remember { mutableStateOf(false) }
     var playlistToDelete by remember { mutableStateOf<Playlist?>(null) }
 
-    // Confirmation dialog for deleting playlist (Section 18: Confirm destructive actions)
+    val likedTracks = remember(likedTracksOrdered, likedTrackIds, allTracks) {
+        if (likedTracksOrdered.isNotEmpty() || likedTrackIds.isEmpty()) {
+            likedTracksOrdered
+        } else {
+            val lookup = allTracks.associateBy { it.id }
+            likedTrackIds.mapNotNull { lookup[it] }
+        }
+    }
+
+    val recentlyPlayedIds = remember(recentlyPlayed) {
+        recentlyPlayed.mapIndexed { idx, t -> t.id to idx }.toMap()
+    }
+
+    val sortedPlaylists = remember(playlists, sortOrder, recentlyPlayedIds) {
+        when (sortOrder) {
+            "A–Z" -> playlists.sortedBy { it.name.lowercase() }
+            "Most Played" -> playlists.sortedWith(
+                compareByDescending<Playlist> { pl ->
+                    pl.trackIds.count { it in recentlyPlayedIds }
+                }.thenByDescending { it.trackIds.size }
+            )
+            else -> playlists.sortedByDescending { it.createdAt }
+        }
+    }
+
+    val sortedAlbums = remember(albums, sortOrder, recentlyPlayedIds) {
+        when (sortOrder) {
+            "A–Z" -> albums.sortedBy { it.title.lowercase() }
+            "Most Played" -> albums.sortedByDescending { alb ->
+                alb.tracks.count { it.id in recentlyPlayedIds }
+            }
+            else -> albums
+        }
+    }
+
+    val sortedArtists = remember(artists, sortOrder, recentlyPlayed) {
+        when (sortOrder) {
+            "A–Z" -> artists.sortedBy { it.name.lowercase() }
+            "Most Played" -> artists.sortedByDescending { art ->
+                recentlyPlayed.count { it.artistId == art.id || it.artist.equals(art.name, ignoreCase = true) }
+            }
+            else -> artists
+        }
+    }
+
     if (playlistToDelete != null) {
         val target = playlistToDelete!!
         AlertDialog(
@@ -124,14 +192,79 @@ fun LibraryScreen(
         )
     }
 
+    if (showAddMenuSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAddMenuSheet = false },
+            sheetState = sheetState,
+            containerColor = Color(0xFF161616)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Add to Library",
+                    style = FlinsTheme.typography.title,
+                    color = FlinsTheme.colors.textPrimary,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("library_create_playlist_option")
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF202020))
+                        .clickable {
+                            showAddMenuSheet = false
+                            onCreatePlaylistClick()
+                        }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = Color(0xFFF0F0F0), modifier = Modifier.size(22.dp))
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text("Create Playlist", style = FlinsTheme.typography.bodyMedium, color = FlinsTheme.colors.textPrimary)
+                        Text("Build a new playlist from scratch", style = FlinsTheme.typography.metadata, color = FlinsTheme.colors.textSecondary)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("library_import_playlist_option")
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF202020))
+                        .clickable {
+                            showAddMenuSheet = false
+                            onImportPlaylistClick()
+                        }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, tint = Color(0xFFF0F0F0), modifier = Modifier.size(22.dp))
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text("Import Playlist", style = FlinsTheme.typography.bodyMedium, color = FlinsTheme.colors.textPrimary)
+                        Text("Import from Spotify or YouTube Music", style = FlinsTheme.typography.metadata, color = FlinsTheme.colors.textSecondary)
+                    }
+                }
+            }
+        }
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(bottom = 140.dp)
+            .statusBarsPadding()
+            .testTag("library_scroll_list"),
+        contentPadding = PaddingValues(bottom = bottomContentPadding)
     ) {
-        // Library Header & Create Playlist button
-        item {
+        // Compact Spotify-inspired Header: Library Title + Search + Add (+) + Settings
+        item(key = "library_header") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -139,343 +272,463 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(
-                        text = "PERSONAL COLLECTION",
-                        style = FlinsTheme.typography.overline,
-                        color = FlinsTheme.colors.textMuted
-                    )
-                    Text(
-                        text = "Your Library",
-                        style = FlinsTheme.typography.hero,
-                        color = FlinsTheme.colors.textPrimary
-                    )
-                }
+                Text(
+                    text = "Your Library",
+                    style = FlinsTheme.typography.hero,
+                    color = FlinsTheme.colors.textPrimary
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // Settings button
+                    GlassIconButton(
+                        onClick = onOpenSearchClick,
+                        size = 40.dp,
+                        testTag = "library_search_button"
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "Search",
+                            tint = Color(0xFFE0E0E0),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    GlassIconButton(
+                        onClick = { showAddMenuSheet = true },
+                        size = 40.dp,
+                        testTag = "library_add_button"
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Create or import playlist",
+                            tint = Color(0xFFE0E0E0),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                     GlassIconButton(
                         onClick = onOpenSettingsClick,
-                        size = 44.dp,
+                        size = 40.dp,
                         testTag = "library_settings_button"
                     ) {
                         Icon(
                             imageVector = Icons.Default.Settings,
                             contentDescription = "Settings",
                             tint = Color(0xFFC0C0C0),
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    // Import playlist button
-                    GlassIconButton(
-                        onClick = onImportPlaylistClick,
-                        size = 44.dp,
-                        testTag = "import_playlist_button"
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = "Import playlist",
-                            tint = Color(0xFFC0C0C0),
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    // Create playlist button
-                    GlassIconButton(
-                        onClick = onCreatePlaylistClick,
-                        size = 44.dp,
-                        testTag = "create_playlist_button"
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Create playlist",
-                            tint = Color(0xFFC0C0C0),
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
             }
         }
 
-        // Library Navigation Tabs (Section 17)
-        item {
+        // Dedicated Compact Recap Entry near the top of Library
+        item(key = "library_recap_entry") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .testTag("library_open_recap_hub")
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(Color(0xFF242424), Color(0xFF181818))
+                        )
+                    )
+                    .border(0.7.dp, Color(0xFF343434), RoundedCornerShape(16.dp))
+                    .clickable(onClick = onOpenRecapHub)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF323232)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = Color(0xFFF0F0F0),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Recap",
+                        style = FlinsTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = FlinsTheme.colors.textPrimary
+                    )
+                    Text(
+                        text = "Monthly & Yearly listening highlights",
+                        style = FlinsTheme.typography.metadata,
+                        color = FlinsTheme.colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Open Recap Hub",
+                    tint = FlinsTheme.colors.textMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+
+        // Category Filter Chips: Playlists, Albums, Artists
+        item(key = "library_category_chips") {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(libraryTabs, key = { it }) { tab ->
                     val isSelected = tab == selectedCategory
-                    val bg = if (isSelected) Color(0xFF454545) else Color(0xFF202020)
-                    val textCol = if (isSelected) Color(0xFFF0F0F0) else FlinsTheme.colors.textSecondary
-
                     Box(
                         modifier = Modifier
-                            .testTag("library_tab_${tab.lowercase().replace(" ", "_")}")
+                            .testTag("library_tab_${tab.lowercase()}")
                             .clip(RoundedCornerShape(FlinsTheme.radii.pill))
-                            .background(bg)
+                            .background(if (isSelected) Color(0xFFEAEAEA) else Color(0xFF202020))
                             .clickable { selectedCategory = tab }
                             .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = tab,
                             style = FlinsTheme.typography.label,
-                            color = textCol
+                            color = if (isSelected) Color(0xFF121212) else FlinsTheme.colors.textSecondary
                         )
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(12.dp))
         }
 
-        // Category Content
+        // Compact Sort & Sync Bar
+        item(key = "library_sort_and_sync") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                LazyRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    item(key = "sort_icon") {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Sort,
+                            contentDescription = "Sort",
+                            tint = FlinsTheme.colors.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    items(sortOptions, key = { it }) { opt ->
+                        val selected = sortOrder == opt
+                        Box(
+                            modifier = Modifier
+                                .testTag("library_sort_${opt.lowercase().replace(" ", "_")}")
+                                .clip(RoundedCornerShape(FlinsTheme.radii.pill))
+                                .background(if (selected) Color(0xFF363636) else Color(0xFF1A1A1A))
+                                .clickable { sortOrder = opt }
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = opt,
+                                style = FlinsTheme.typography.metadata,
+                                color = if (selected) Color(0xFFF0F0F0) else FlinsTheme.colors.textMuted
+                            )
+                        }
+                    }
+                }
+
+                if (isSyncingLibrary) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = Color(0xFFE0E0E0),
+                        strokeWidth = 2.dp
+                    )
+                } else if (isYtAuthenticated) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    GlassIconButton(
+                        onClick = onRefreshLibrarySync,
+                        size = 32.dp,
+                        testTag = "library_refresh_sync_button"
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Sync YouTube Music library",
+                            tint = Color(0xFFD0D0D0),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+            if (!syncErrorMessage.isNullOrBlank()) {
+                Text(
+                    text = syncErrorMessage,
+                    style = FlinsTheme.typography.metadata,
+                    color = FlinsError,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+
+        // Collection Content
         when (selectedCategory) {
-            "Liked Songs" -> {
-                item {
-                    // Liked Songs Hero Banner
-                    GlassCard(
+            "Playlists" -> {
+                // Dedicated Liked Songs Playlist Row
+                item(key = "library_liked_songs_row") {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp),
-                        shape = RoundedCornerShape(22.dp),
-                        backgroundColor = Color(0xFF202020),
-                        borderColor = Color(0xFF383838)
+                            .testTag("library_liked_songs_row")
+                            .clickable(onClick = onOpenLikedSongs)
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(58.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        colors = listOf(Color(0xFF525252), Color(0xFF282828))
+                                    )
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Favorite,
+                                contentDescription = "Liked Songs",
+                                tint = Color(0xFFF4F4F4),
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Liked Songs",
+                                style = FlinsTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = FlinsTheme.colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = if (isYtAuthenticated) {
+                                    "Playlist • ${likedTracks.size} songs • YouTube Music"
+                                } else {
+                                    "Playlist • ${likedTracks.size} songs"
+                                },
+                                style = FlinsTheme.typography.metadata,
+                                color = FlinsTheme.colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (sortedPlaylists.isEmpty()) {
+                    item(key = "playlists_empty_hint") {
+                        EmptyState(
+                            title = "No playlists yet",
+                            subtitle = "Tap + to create a playlist or import from Spotify & YouTube Music.",
+                            icon = Icons.Default.MusicNote,
+                            actionButtonText = "Create Playlist",
+                            onActionClick = onCreatePlaylistClick
+                        )
+                    }
+                } else {
+                    items(sortedPlaylists, key = { "lib_pl_${it.id}" }) { pl ->
+                        val trackCount = maxOf(pl.trackIds.size, pl.trackCount)
+                        val ownerOrSub = pl.subtitle.ifBlank { pl.ownerName }
+                        val sourceLabel = when (pl.sourceType) {
+                            PlaylistSourceType.IMPORTED -> "Imported"
+                            PlaylistSourceType.LIKED_SONGS -> "YouTube Music"
+                            PlaylistSourceType.SAVED_PUBLIC, PlaylistSourceType.PUBLIC_UNSAVED -> ownerOrSub.ifBlank { "YouTube Music" }
+                            else -> ownerOrSub.ifBlank { "Playlist" }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(18.dp),
+                                .testTag("library_playlist_row_${pl.id}")
+                                .clickable { onPlaylistClick(pl) }
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(
-                                        Brush.linearGradient(
-                                            colors = listOf(Color(0xFF454545), Color(0xFF282828))
-                                        )
-                                    ),
+                                    .size(58.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF222222)),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Favorite,
-                                    contentDescription = null,
-                                    tint = Color(0xFFF0F0F0),
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(16.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Liked Songs",
-                                    style = FlinsTheme.typography.title,
-                                    color = FlinsTheme.colors.textPrimary
-                                )
-                                Text(
-                                    text = "${likedTracks.size} frequencies stored locally",
-                                    style = FlinsTheme.typography.bodyMedium,
-                                    color = FlinsTheme.colors.textSecondary
-                                )
-                            }
-                            if (likedTracks.isNotEmpty()) {
-                                GlassIconButton(
-                                    onClick = { onTrackClick(likedTracks.first(), likedTracks) },
-                                    size = 44.dp
-                                ) {
+                                val artUrl = pl.artwork
+                                if (artUrl.isNotBlank()) {
+                                    AsyncImage(
+                                        model = artUrl,
+                                        contentDescription = pl.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
                                     Icon(
-                                        imageVector = Icons.Default.PlayArrow,
-                                        contentDescription = "Play all",
-                                        tint = Color(0xFFF0F0F0),
+                                        imageVector = Icons.Default.MusicNote,
+                                        contentDescription = null,
+                                        tint = FlinsTheme.colors.textMuted,
                                         modifier = Modifier.size(24.dp)
                                     )
                                 }
                             }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-
-                if (likedTracks.isEmpty()) {
-                    item {
-                        EmptyState(
-                            title = "No liked frequencies",
-                            subtitle = "Tap the heart icon on any track to save it here for instant recall.",
-                            icon = Icons.Default.Favorite
-                        )
-                    }
-                } else {
-                    items(likedTracks, key = { "lib_liked_${it.id}" }) { track ->
-                        Box(modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)) {
-                            SongRow(
-                                track = track,
-                                onTrackClick = { onTrackClick(track, likedTracks) },
-                                isCurrentPlaying = track.id == currentPlayingTrack?.id,
-                                isLiked = true,
-                                onLikeToggle = { onLikeToggle(track.id) },
-                                onMoreClick = { onTrackOptionsClick(track) },
-                                onArtistClick = { artistName ->
-                                    val foundArtist = artists.find { it.id == track.artistId || it.name.equals(artistName, ignoreCase = true) }
-                                        ?: Artist(id = if (track.artistId.isNotBlank() && track.artistId != "art_1") track.artistId else "art_${artistName.lowercase().replace(" ", "_")}", name = artistName, artwork = track.artwork)
-                                    onArtistClick(foundArtist)
-                                },
-                                onAlbumClick = { albumTitle ->
-                                    val foundAlbum = albums.find {
-                                        (track.albumId.isNotBlank() && !track.albumId.startsWith("alb_") && it.id == track.albumId) ||
-                                        it.title.equals(albumTitle, ignoreCase = true) ||
-                                        it.title.equals(track.album, ignoreCase = true)
-                                    } ?: Album(
-                                        id = if (track.albumId.isNotBlank() && !track.albumId.startsWith("alb_")) track.albumId else "alb_${(albumTitle.ifBlank { track.album }).lowercase().replace(" ", "_")}",
-                                        title = if (track.album.isNotBlank()) track.album else albumTitle,
-                                        artist = track.artist,
-                                        artistId = track.artistId,
-                                        artwork = track.artwork,
-                                        bannerArtwork = track.bannerArtwork
-                                    )
-                                    onAlbumClick(foundAlbum)
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-            "Playlists" -> {
-                item {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        GlassButton(
-                            onClick = onCreatePlaylistClick,
-                            modifier = Modifier.weight(1f).height(40.dp),
-                            variant = GlassButtonVariant.SECONDARY,
-                            shape = RoundedCornerShape(FlinsTheme.radii.pill),
-                            testTag = "playlists_tab_create_button"
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFFC0C0C0))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Create", style = FlinsTheme.typography.label, color = FlinsTheme.colors.textPrimary)
-                        }
-
-                        GlassButton(
-                            onClick = onImportPlaylistClick,
-                            modifier = Modifier.weight(1f).height(40.dp),
-                            variant = GlassButtonVariant.PRIMARY,
-                            shape = RoundedCornerShape(FlinsTheme.radii.pill),
-                            testTag = "playlists_tab_import_button"
-                        ) {
-                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.Black)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Import", style = FlinsTheme.typography.label, color = Color.Black)
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
-
-                if (playlists.isEmpty()) {
-                    item {
-                        EmptyState(
-                            title = "No playlists crafted",
-                            subtitle = "Create a custom sanctuary or import playlists from Spotify & YouTube Music.",
-                            icon = Icons.Default.Add,
-                            actionButtonText = "Import Playlist",
-                            onActionClick = onImportPlaylistClick
-                        )
-                    }
-                } else {
-                    item {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 20.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            items(playlists, key = { it.id }) { pl ->
-                                PlaylistCard(
-                                    playlist = pl,
-                                    onClick = { onPlaylistClick(pl) }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = pl.name,
+                                    style = FlinsTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = FlinsTheme.colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "$sourceLabel • $trackCount ${if (trackCount == 1) "song" else "songs"}",
+                                    style = FlinsTheme.typography.metadata,
+                                    color = FlinsTheme.colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
                 }
             }
+
             "Albums" -> {
-                item {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        items(albums, key = { it.id }) { alb ->
-                            AlbumCard(
-                                album = alb,
-                                onClick = { onAlbumClick(alb) }
-                            )
-                        }
-                    }
-                }
-            }
-            "Artists" -> {
-                item {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        items(artists, key = { it.id }) { art ->
-                            ArtistCard(
-                                artist = art,
-                                onClick = { onArtistClick(art) }
-                            )
-                        }
-                    }
-                }
-            }
-            "Downloads" -> {
-                item {
-                    EmptyState(
-                        title = "Downloads Ready",
-                        subtitle = "Offline listening architecture is ready. Download tracks from any album view.",
-                        icon = Icons.Default.DownloadDone
-                    )
-                }
-            }
-            "Recently Played" -> {
-                if (recentlyPlayed.isEmpty()) {
-                    item {
+                if (sortedAlbums.isEmpty()) {
+                    item(key = "albums_empty") {
                         EmptyState(
-                            title = "History is clear",
-                            subtitle = "Tracks you play will flow into this timeline.",
-                            icon = Icons.Default.History
+                            title = "No saved albums",
+                            subtitle = "Save albums from Search or Home to build your album shelf.",
+                            icon = Icons.Default.Album
                         )
                     }
                 } else {
-                    items(recentlyPlayed, key = { it.id }) { track ->
-                        Box(modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)) {
-                            SongRow(
-                                track = track,
-                                onTrackClick = { onTrackClick(track, recentlyPlayed) },
-                                isCurrentPlaying = track.id == currentPlayingTrack?.id,
-                                isLiked = likedTrackIds.contains(track.id),
-                                onLikeToggle = { onLikeToggle(track.id) },
-                                onMoreClick = { onTrackOptionsClick(track) },
-                                onArtistClick = { artistName ->
-                                    val foundArtist = artists.find { it.id == track.artistId || it.name.equals(artistName, ignoreCase = true) }
-                                        ?: Artist(id = if (track.artistId.isNotBlank() && track.artistId != "art_1") track.artistId else "art_${artistName.lowercase().replace(" ", "_")}", name = artistName, artwork = track.artwork)
-                                    onArtistClick(foundArtist)
-                                },
-                                onAlbumClick = { albumTitle ->
-                                    val foundAlbum = albums.find {
-                                        (track.albumId.isNotBlank() && !track.albumId.startsWith("alb_") && it.id == track.albumId) ||
-                                        it.title.equals(albumTitle, ignoreCase = true) ||
-                                        it.title.equals(track.album, ignoreCase = true)
-                                    } ?: Album(
-                                        id = if (track.albumId.isNotBlank() && !track.albumId.startsWith("alb_")) track.albumId else "alb_${(albumTitle.ifBlank { track.album }).lowercase().replace(" ", "_")}",
-                                        title = if (track.album.isNotBlank()) track.album else albumTitle,
-                                        artist = track.artist,
-                                        artistId = track.artistId,
-                                        artwork = track.artwork,
-                                        bannerArtwork = track.bannerArtwork
+                    items(sortedAlbums, key = { "lib_alb_${it.id}" }) { alb ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onAlbumClick(alb) }
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(58.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF222222)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (alb.artwork.isNotBlank()) {
+                                    AsyncImage(
+                                        model = alb.artwork,
+                                        contentDescription = alb.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
                                     )
-                                    onAlbumClick(foundAlbum)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Album,
+                                        contentDescription = null,
+                                        tint = FlinsTheme.colors.textMuted,
+                                        modifier = Modifier.size(24.dp)
+                                    )
                                 }
-                            )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = alb.title,
+                                    style = FlinsTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = FlinsTheme.colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "Album • ${alb.artist}",
+                                    style = FlinsTheme.typography.metadata,
+                                    color = FlinsTheme.colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            "Artists" -> {
+                if (sortedArtists.isEmpty()) {
+                    item(key = "artists_empty") {
+                        EmptyState(
+                            title = "No followed artists",
+                            subtitle = "Follow artists to see them listed here.",
+                            icon = Icons.Default.Person
+                        )
+                    }
+                } else {
+                    items(sortedArtists, key = { "lib_art_${it.id}" }) { art ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onArtistClick(art) }
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(58.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF222222)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (art.artwork.isNotBlank()) {
+                                    AsyncImage(
+                                        model = art.artwork,
+                                        contentDescription = art.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Person,
+                                        contentDescription = null,
+                                        tint = FlinsTheme.colors.textMuted,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = art.name,
+                                    style = FlinsTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = FlinsTheme.colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "Artist",
+                                    style = FlinsTheme.typography.metadata,
+                                    color = FlinsTheme.colors.textSecondary
+                                )
+                            }
                         }
                     }
                 }

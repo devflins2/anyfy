@@ -20,7 +20,6 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -53,7 +52,6 @@ fun TrackOptionsBottomSheet(
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
     onAddToPlaylist: () -> Unit,
-    onStartRadio: (() -> Unit)? = null,
     onGoToArtist: () -> Unit,
     onGoToAlbum: () -> Unit,
     onRemoveFromPlaylist: (() -> Unit)? = null,
@@ -153,17 +151,6 @@ fun TrackOptionsBottomSheet(
                     onDismiss()
                 }
             )
-
-            if (onStartRadio != null) {
-                OptionRow(
-                    icon = Icons.Default.Radio,
-                    title = "Start Radio",
-                    onClick = {
-                        onStartRadio()
-                        onDismiss()
-                    }
-                )
-            }
 
             OptionRow(
                 icon = Icons.Default.Person,

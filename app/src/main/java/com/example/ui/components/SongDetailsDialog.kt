@@ -93,6 +93,33 @@ fun SongDetailsDialog(
                 if (track.mood.isNotBlank()) {
                     DetailRow(label = "Mood", value = track.mood)
                 }
+
+                // Live Return YouTube Dislike Stats (non-blocking background lookup)
+                val rydVotesState = androidx.compose.runtime.remember(track.id) {
+                    androidx.compose.runtime.mutableStateOf<com.example.service.sponsorblock.VideoVotes?>(null)
+                }
+                val rydLoadedState = androidx.compose.runtime.remember(track.id) {
+                    androidx.compose.runtime.mutableStateOf(false)
+                }
+                androidx.compose.runtime.LaunchedEffect(track.id) {
+                    if (track.id.startsWith("yt_")) {
+                        rydVotesState.value = com.example.service.sponsorblock.ReturnYouTubeDislikeRepository
+                            .getInstance()
+                            .getVotes(track.id)
+                    }
+                    rydLoadedState.value = true
+                }
+                val rydVotes = rydVotesState.value
+                if (rydVotes != null) {
+                    DetailRow(label = "YouTube Likes", value = formatCount(rydVotes.likes.toLong()))
+                    DetailRow(label = "Dislikes (RYD)", value = formatCount(rydVotes.dislikes.toLong()))
+                    if (rydVotes.viewCount > 0L) {
+                        DetailRow(label = "Views", value = formatCount(rydVotes.viewCount))
+                    }
+                } else if (rydLoadedState.value && track.id.startsWith("yt_")) {
+                    DetailRow(label = "RYD Community", value = "Stats unavailable", valueColor = Color(0xFF888888))
+                }
+
                 DetailRow(
                     label = "Status",
                     value = if (isAvailable) "Available for playback" else "Currently unavailable",
@@ -143,5 +170,14 @@ private fun DetailRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+private fun formatCount(n: Long): String {
+    return when {
+        n >= 1_000_000_000L -> String.format(java.util.Locale.US, "%.1fB", n / 1_000_000_000.0)
+        n >= 1_000_000L -> String.format(java.util.Locale.US, "%.1fM", n / 1_000_000.0)
+        n >= 1_000L -> String.format(java.util.Locale.US, "%.1fK", n / 1_000.0)
+        else -> n.toString()
     }
 }

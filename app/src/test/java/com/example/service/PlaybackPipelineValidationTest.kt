@@ -18,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -68,8 +69,14 @@ class PlaybackPipelineValidationTest {
             .edit()
             .clear()
             .commit()
+        YtAccountManager.getInstance(context).clearAccounts()
         PlaybackDiagnosticLogger.init(context)
         playbackService = PlaybackService(context)
+    }
+
+    @After
+    fun tearDown() {
+        YtAccountManager.getInstance(context).clearAccounts()
     }
 
     // POINT 1: Track selection and actual YouTube Music video ID

@@ -24,14 +24,35 @@ class AdminDashboardViewModel(
             "gauravkushwaha9901@gmail.com"
         )
 
+        val ADMIN_ACCOUNT_IDS = listOf(
+            "firearena2"
+        )
+
+        fun normalizeIdentifier(raw: String?): String {
+            return raw.orEmpty().trim().lowercase().removePrefix("@")
+        }
+
         /**
-         * Pure UI gating helper: returns true if the email is present in the admin allowlist.
-         * The backend remains the authoritative source of verification and authorization.
+         * Pure UI gating helper: matches normalized admin emails or verified YouTube Music admin handles/IDs.
+         * Never use loose display names here. Backend endpoints still enforce verified Firebase ID tokens.
          */
-        fun isUserAdmin(email: String?): Boolean {
-            if (email.isNullOrBlank()) return false
-            val cleanEmail = email.lowercase().trim()
-            return ADMIN_EMAILS.any { it.equals(cleanEmail, ignoreCase = true) }
+        fun isUserAdmin(identifier: String?): Boolean {
+            if (identifier.isNullOrBlank()) return false
+            val rawLower = identifier.lowercase().trim()
+            val cleanHandle = normalizeIdentifier(identifier)
+            return ADMIN_EMAILS.any { it.equals(rawLower, ignoreCase = true) } ||
+                ADMIN_ACCOUNT_IDS.any { it.equals(cleanHandle, ignoreCase = true) }
+        }
+
+        /**
+         * Verifies an authenticated YtAccount identity before granting UI admin access.
+         * Requires an authenticated non-guest account with an active session credential and matches
+         * verified email/channelHandle or account ID (never display name alone).
+         */
+        fun isAccountAdmin(account: com.example.service.integrations.ytmusic.YtAccount?): Boolean {
+            if (account == null || account.id.equals("guest_local", ignoreCase = true)) return false
+            if (account.cookie.isBlank()) return false
+            return isUserAdmin(account.email) || isUserAdmin(account.id)
         }
     }
 
@@ -61,15 +82,17 @@ class AdminDashboardViewModel(
     }
 
     fun checkAdminAccess(explicitEmail: String? = null) {
-        val email = explicitEmail ?: try {
+        if (explicitEmail != null) {
+            _isAdmin.value = explicitEmail.isNotBlank() && isUserAdmin(explicitEmail)
+            return
+        }
+        val activeAccount = try {
             val app = com.example.FlinsApplication.instance
-            app?.let { com.example.service.integrations.ytmusic.YtAccountManager.getInstance(it).activeAccount.value?.email }
+            app?.let { com.example.service.integrations.ytmusic.YtAccountManager.getInstance(it).activeAccount.value }
         } catch (_: Throwable) {
             null
         }
-
-        // Strict requirement: Only signed-in users whose email matches allowlist.
-        _isAdmin.value = !email.isNullOrBlank() && isUserAdmin(email)
+        _isAdmin.value = isAccountAdmin(activeAccount)
     }
 
     fun setExplicitAdmin(authorized: Boolean) {

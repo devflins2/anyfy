@@ -1,5 +1,6 @@
 package com.example.ui.screens.playlist
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -9,6 +10,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,24 +34,31 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -60,6 +69,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +82,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,6 +90,7 @@ import coil.compose.AsyncImage
 import com.example.model.Album
 import com.example.model.Artist
 import com.example.model.Playlist
+import com.example.model.PlaylistSourceType
 import com.example.model.Track
 import com.example.ui.components.EditPlaylistBottomSheet
 import com.example.ui.components.EmptyState
@@ -115,11 +127,15 @@ fun PlaylistDetailScreen(
     onDeletePlaylist: (String) -> Unit,
     onUpdatePlaylist: ((id: String, name: String, description: String, artwork: String) -> Unit)? = null,
     onRemoveTrack: ((Track) -> Unit)? = null,
+    onRemoveTrackAt: ((Track, Int) -> Unit)? = null,
     onRemoveMultipleTracks: ((List<String>) -> Unit)? = null,
     onReorderTracks: ((List<String>) -> Unit)? = null,
     onPlayNext: ((Track) -> Unit)? = null,
     onAddToQueue: ((Track) -> Unit)? = null,
+    onAddPlaylistToQueue: ((List<Track>) -> Unit)? = null,
     onAddTrackToPlaylist: ((String, Track) -> Unit)? = null,
+    onAddToLibrary: ((Playlist) -> Unit)? = null,
+    onRemoveFromLibrary: ((String) -> Unit)? = null,
     undoRemovalState: RemovedTrackInfo? = null,
     onUndoRemove: (() -> Unit)? = null,
     onDismissUndo: (() -> Unit)? = null,
@@ -127,9 +143,16 @@ fun PlaylistDetailScreen(
     onBack: () -> Unit,
     onArtistClick: ((Artist) -> Unit)? = null,
     onAlbumClick: ((Album) -> Unit)? = null,
+    onSearchTracks: (suspend (String) -> List<Track>)? = null,
+    onSyncToYouTube: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
+
+    val context = LocalContext.current
+    val isEditable = playlist.isEditable
+    val isSavedInLibrary = playlist.isSavedInLibrary
+    val isLocalOnly = playlist.id.startsWith("pl_")
 
     // Modal and dialog states
     var isEditingDetails by remember { mutableStateOf(false) }
@@ -142,9 +165,10 @@ fun PlaylistDetailScreen(
     var searchQuery by remember { mutableStateOf("") }
     var sortOrder by remember { mutableStateOf(PlaylistSortOrder.CUSTOM) }
     var isSortMenuOpen by remember { mutableStateOf(false) }
+    var isPlaylistMenuOpen by remember { mutableStateOf(false) }
     var isAddSongsSheetOpen by remember { mutableStateOf(false) }
     var viewingTrackDetails by remember { mutableStateOf<Track?>(null) }
-    var activeContextTrack by remember { mutableStateOf<Track?>(null) }
+    var activeContextTrackEntry by remember { mutableStateOf<Pair<Int, Track>?>(null) }
 
     // Map playlist track IDs to tracks
     val playlistTracks = remember(playlist.trackIds, allTracks) {
@@ -155,8 +179,8 @@ fun PlaylistDetailScreen(
                     title = "Saved Song",
                     artist = "Unknown Artist",
                     artistId = "",
-                    album = playlist.name,
-                    albumId = playlist.id,
+                    album = "",
+                    albumId = "",
                     artwork = playlist.artwork,
                     durationSeconds = 0,
                     audioUrl = null
@@ -193,6 +217,7 @@ fun PlaylistDetailScreen(
         val minutes = (totalDurationSeconds % 3600) / 60
         val seconds = totalDurationSeconds % 60
         when {
+            totalDurationSeconds <= 0 -> "--:--"
             hours > 0 -> "${hours} hr ${minutes} min"
             minutes > 0 -> "${minutes} min ${seconds} sec"
             else -> "${seconds} sec"
@@ -300,9 +325,10 @@ fun PlaylistDetailScreen(
         )
     }
 
-    // Context Menu Bottom Sheet
-    if (activeContextTrack != null) {
-        val track = activeContextTrack!!
+    // Context Menu Bottom Sheet for individual tracks
+    if (activeContextTrackEntry != null) {
+        val (trackIndex, track) = activeContextTrackEntry!!
+        val originalPos = if (sortOrder == PlaylistSortOrder.CUSTOM && searchQuery.isBlank()) trackIndex else null
         TrackOptionsBottomSheet(
             track = track,
             isLiked = likedTrackIds.contains(track.id),
@@ -310,22 +336,50 @@ fun PlaylistDetailScreen(
             onPlayNext = { onPlayNext?.invoke(track) },
             onAddToQueue = { onAddToQueue?.invoke(track) },
             onAddToPlaylist = { onTrackOptionsClick(track) },
-            onGoToArtist = { /* Handled via main navigation if needed */ },
-            onGoToAlbum = { /* Handled via main navigation if needed */ },
-            onRemoveFromPlaylist = { onRemoveTrack?.invoke(track) },
+            onGoToArtist = {
+                onArtistClick?.invoke(
+                    Artist(
+                        id = track.artistId.ifBlank { "art_${track.artist.lowercase().replace(" ", "_")}" },
+                        name = track.artist,
+                        artwork = track.artwork
+                    )
+                )
+            },
+            onGoToAlbum = {
+                onAlbumClick?.invoke(
+                    Album(
+                        id = track.albumId.ifBlank { "alb_${track.album.lowercase().replace(" ", "_")}" },
+                        title = track.album.ifBlank { "Single" },
+                        artist = track.artist,
+                        artistId = track.artistId,
+                        artwork = track.artwork,
+                        bannerArtwork = track.bannerArtwork
+                    )
+                )
+            },
+            onRemoveFromPlaylist = if (isEditable && (onRemoveTrackAt != null || onRemoveTrack != null)) {
+                {
+                    if (onRemoveTrackAt != null && originalPos != null) {
+                        onRemoveTrackAt(track, originalPos)
+                    } else {
+                        onRemoveTrack?.invoke(track)
+                    }
+                }
+            } else null,
             onViewDetails = { viewingTrackDetails = track },
-            onDismiss = { activeContextTrack = null }
+            onDismiss = { activeContextTrackEntry = null }
         )
     }
 
-    // Add Songs Picker Bottom Sheet
-    if (isAddSongsSheetOpen) {
+    // Add Songs Picker Bottom Sheet (owner only)
+    if (isEditable && isAddSongsSheetOpen) {
         AddSongsPickerSheet(
             allTracks = allTracks,
             playlist = playlist,
             onAddTrack = { trackToAdd ->
                 onAddTrackToPlaylist?.invoke(playlist.id, trackToAdd)
             },
+            onSearchTracks = onSearchTracks,
             onDismiss = { isAddSongsSheetOpen = false }
         )
     }
@@ -464,48 +518,210 @@ fun PlaylistDetailScreen(
                                 }
                             }
 
-                            // Edit Details Button
-                            GlassIconButton(
-                                onClick = { isEditingDetails = true },
-                                size = 40.dp
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Edit,
-                                    contentDescription = "Edit Playlist",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-
-                            // Multi-Select Toggle
-                            if (playlistTracks.isNotEmpty()) {
+                            // Edit Details Button (Owner only)
+                            if (isEditable && onUpdatePlaylist != null) {
                                 GlassIconButton(
-                                    onClick = {
-                                        isMultiSelectMode = true
-                                        isReorderMode = false
-                                    },
-                                    size = 40.dp
+                                    onClick = { isEditingDetails = true },
+                                    size = 40.dp,
+                                    testTag = "edit_playlist_button"
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = "Select Multiple",
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "Edit Playlist",
                                         tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else if (!isEditable) {
+                                // Add/Remove Library button for Public / Saved playlists
+                                GlassIconButton(
+                                    onClick = {
+                                        if (isSavedInLibrary) onRemoveFromLibrary?.invoke(playlist.id)
+                                        else onAddToLibrary?.invoke(playlist)
+                                    },
+                                    size = 40.dp,
+                                    testTag = "toggle_library_playlist_button"
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSavedInLibrary) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                        contentDescription = if (isSavedInLibrary) "Remove from Library" else "Add to Library",
+                                        tint = if (isSavedInLibrary) Color(0xFFF0F0F0) else Color(0xFFC0C0C0),
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
 
-                            // Delete Playlist Button
-                            GlassIconButton(
-                                onClick = { isDeleteConfirmationOpen = true },
-                                size = 40.dp
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Delete Playlist",
-                                    tint = FlinsError,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                            // Context-Aware Playlist More Menu
+                            Box {
+                                GlassIconButton(
+                                    onClick = { isPlaylistMenuOpen = true },
+                                    size = 40.dp,
+                                    testTag = "playlist_more_menu_button"
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.MoreVert,
+                                        contentDescription = "Playlist Options",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+
+                                DropdownMenu(
+                                    expanded = isPlaylistMenuOpen,
+                                    onDismissRequest = { isPlaylistMenuOpen = false },
+                                    modifier = Modifier
+                                        .background(Color(0xFF1A1A1A))
+                                        .border(1.dp, Color(0xFF2E2E2E), RoundedCornerShape(12.dp))
+                                ) {
+                                    if (displayedTracks.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text("Play", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                            leadingIcon = { Icon(Icons.Default.PlayArrow, null, tint = Color(0xFFD0D0D0)) },
+                                            onClick = {
+                                                isPlaylistMenuOpen = false
+                                                onTrackClick(displayedTracks.first(), displayedTracks)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Shuffle", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                            leadingIcon = { Icon(Icons.Default.Shuffle, null, tint = Color(0xFFD0D0D0)) },
+                                            onClick = {
+                                                isPlaylistMenuOpen = false
+                                                val shuffled = displayedTracks.shuffled()
+                                                onTrackClick(shuffled.first(), shuffled)
+                                            }
+                                        )
+                                        if (onAddPlaylistToQueue != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("Add to Queue", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, null, tint = Color(0xFFD0D0D0)) },
+                                                onClick = {
+                                                    isPlaylistMenuOpen = false
+                                                    onAddPlaylistToQueue(displayedTracks)
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    if (isEditable) {
+                                        if (onUpdatePlaylist != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("Rename & Edit Details", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                                leadingIcon = { Icon(Icons.Default.Edit, null, tint = Color(0xFFD0D0D0)) },
+                                                onClick = {
+                                                    isPlaylistMenuOpen = false
+                                                    isEditingDetails = true
+                                                }
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Add Songs", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                            leadingIcon = { Icon(Icons.Default.Add, null, tint = Color(0xFFD0D0D0)) },
+                                            onClick = {
+                                                isPlaylistMenuOpen = false
+                                                isAddSongsSheetOpen = true
+                                            }
+                                        )
+                                        if (playlistTracks.size > 1) {
+                                            DropdownMenuItem(
+                                                text = { Text(if (isReorderMode) "Done Reordering" else "Reorder Songs", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                                leadingIcon = { Icon(Icons.Default.SwapVert, null, tint = Color(0xFFD0D0D0)) },
+                                                onClick = {
+                                                    isPlaylistMenuOpen = false
+                                                    sortOrder = PlaylistSortOrder.CUSTOM
+                                                    searchQuery = ""
+                                                    isMultiSelectMode = false
+                                                    isReorderMode = !isReorderMode
+                                                }
+                                            )
+                                        }
+                                        if (playlistTracks.isNotEmpty()) {
+                                            DropdownMenuItem(
+                                                text = { Text("Select Songs to Remove", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                                leadingIcon = { Icon(Icons.Default.Check, null, tint = Color(0xFFD0D0D0)) },
+                                                onClick = {
+                                                    isPlaylistMenuOpen = false
+                                                    isMultiSelectMode = true
+                                                    isReorderMode = false
+                                                }
+                                            )
+                                        }
+                                        if (isLocalOnly && onSyncToYouTube != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("Sync to YouTube Music", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                                leadingIcon = { Icon(Icons.Default.CloudUpload, null, tint = Color(0xFFD0D0D0)) },
+                                                onClick = {
+                                                    isPlaylistMenuOpen = false
+                                                    onSyncToYouTube()
+                                                }
+                                            )
+                                        }
+                                    } else {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    if (isSavedInLibrary) "Remove from Library" else "Add to Library",
+                                                    color = FlinsTheme.colors.textPrimary,
+                                                    style = FlinsTheme.typography.bodyMedium
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (isSavedInLibrary) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                                    null,
+                                                    tint = Color(0xFFD0D0D0)
+                                                )
+                                            },
+                                            onClick = {
+                                                isPlaylistMenuOpen = false
+                                                if (isSavedInLibrary) onRemoveFromLibrary?.invoke(playlist.id)
+                                                else onAddToLibrary?.invoke(playlist)
+                                            }
+                                        )
+                                    }
+
+                                    if (onRefresh != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("Refresh Playlist", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                            leadingIcon = { Icon(Icons.Default.Refresh, null, tint = Color(0xFFD0D0D0)) },
+                                            onClick = {
+                                                isPlaylistMenuOpen = false
+                                                onRefresh()
+                                            }
+                                        )
+                                    }
+
+                                    if (!isLocalOnly) {
+                                        DropdownMenuItem(
+                                            text = { Text("Share Playlist", color = FlinsTheme.colors.textPrimary, style = FlinsTheme.typography.bodyMedium) },
+                                            leadingIcon = { Icon(Icons.Default.Share, null, tint = Color(0xFFD0D0D0)) },
+                                            onClick = {
+                                                isPlaylistMenuOpen = false
+                                                val cleanShareId = playlist.id.removePrefix("VL")
+                                                val shareUrl = "https://music.youtube.com/playlist?list=$cleanShareId"
+                                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_SUBJECT, playlist.name)
+                                                    putExtra(Intent.EXTRA_TEXT, "${playlist.name}\n$shareUrl")
+                                                }
+                                                runCatching {
+                                                    context.startActivity(Intent.createChooser(intent, "Share playlist"))
+                                                }
+                                            }
+                                        )
+                                    }
+
+                                    if (isEditable) {
+                                        DropdownMenuItem(
+                                            text = { Text("Delete Playlist", color = FlinsError, style = FlinsTheme.typography.bodyMedium) },
+                                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = FlinsError) },
+                                            onClick = {
+                                                isPlaylistMenuOpen = false
+                                                isDeleteConfirmationOpen = true
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -615,46 +831,115 @@ fun PlaylistDetailScreen(
                         style = FlinsTheme.typography.metadata,
                         color = FlinsCyan
                     )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val badgeText = when {
+                        isLocalOnly -> "Local Only • Tap to Sync"
+                        isEditable -> "Synced with YouTube Music"
+                        isSavedInLibrary -> "Saved in Library • Read-only"
+                        else -> "Public Playlist • Not in Library"
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(FlinsTheme.radii.pill))
+                            .background(Color(0xFF1F1F1F))
+                            .border(1.dp, Color(0xFF333333), RoundedCornerShape(FlinsTheme.radii.pill))
+                            .then(
+                                if (isLocalOnly && isEditable && onSyncToYouTube != null) {
+                                    Modifier.clickable { onSyncToYouTube() }
+                                } else if (!isEditable) {
+                                    Modifier.clickable {
+                                        if (isSavedInLibrary) onRemoveFromLibrary?.invoke(playlist.id)
+                                        else onAddToLibrary?.invoke(playlist)
+                                    }
+                                } else Modifier
+                            )
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                isLocalOnly -> Icons.Default.CloudUpload
+                                isEditable -> Icons.Default.CloudDone
+                                isSavedInLibrary -> Icons.Default.Bookmark
+                                else -> Icons.Default.Public
+                            },
+                            contentDescription = null,
+                            tint = Color(0xFFC0C0C0),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = badgeText,
+                            style = FlinsTheme.typography.metadata,
+                            color = Color(0xFFD0D0D0)
+                        )
+                    }
                     Spacer(modifier = Modifier.height(18.dp))
 
-                    if (playlistTracks.isNotEmpty()) {
+                    if (playlistTracks.isNotEmpty() || !isEditable) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            GlassButton(
-                                onClick = {
-                                    if (displayedTracks.isNotEmpty()) {
-                                        onTrackClick(displayedTracks.first(), displayedTracks)
-                                    }
-                                },
-                                variant = GlassButtonVariant.PRIMARY
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = null,
-                                    tint = FlinsDarkBg,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Play All", style = FlinsTheme.typography.button, color = FlinsDarkBg)
+                            if (playlistTracks.isNotEmpty()) {
+                                GlassButton(
+                                    onClick = {
+                                        if (displayedTracks.isNotEmpty()) {
+                                            onTrackClick(displayedTracks.first(), displayedTracks)
+                                        }
+                                    },
+                                    variant = GlassButtonVariant.PRIMARY
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        tint = FlinsDarkBg,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Play All", style = FlinsTheme.typography.button, color = FlinsDarkBg)
+                                }
+
+                                GlassIconButton(
+                                    onClick = {
+                                        if (displayedTracks.isNotEmpty()) {
+                                            val shuffled = displayedTracks.shuffled()
+                                            onTrackClick(shuffled.first(), shuffled)
+                                        }
+                                    },
+                                    size = 46.dp
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Shuffle,
+                                        contentDescription = "Shuffle Play",
+                                        tint = Color(0xFFC0C0C0),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
 
-                            GlassIconButton(
-                                onClick = {
-                                    if (displayedTracks.isNotEmpty()) {
-                                        val shuffled = displayedTracks.shuffled()
-                                        onTrackClick(shuffled.first(), shuffled)
-                                    }
-                                },
-                                size = 46.dp
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Shuffle,
-                                    contentDescription = "Shuffle Play",
-                                    tint = Color(0xFFC0C0C0),
-                                    modifier = Modifier.size(20.dp)
-                                )
+                            if (!isEditable) {
+                                GlassButton(
+                                    onClick = {
+                                        if (isSavedInLibrary) onRemoveFromLibrary?.invoke(playlist.id)
+                                        else onAddToLibrary?.invoke(playlist)
+                                    },
+                                    variant = if (isSavedInLibrary) GlassButtonVariant.SECONDARY else GlassButtonVariant.PRIMARY,
+                                    testTag = "header_library_action_button"
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSavedInLibrary) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                        contentDescription = null,
+                                        tint = if (isSavedInLibrary) Color(0xFFF0F0F0) else FlinsDarkBg,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isSavedInLibrary) "In Library" else "Add to Library",
+                                        style = FlinsTheme.typography.button,
+                                        color = if (isSavedInLibrary) Color(0xFFF0F0F0) else FlinsDarkBg
+                                    )
+                                }
                             }
                         }
                     }
@@ -680,11 +965,12 @@ fun PlaylistDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Reorder toggle (available in Custom Order)
-                        if (sortOrder == PlaylistSortOrder.CUSTOM && searchQuery.isBlank() && playlistTracks.size > 1 && !isMultiSelectMode) {
+                        // Reorder toggle (owner only, available in Custom Order)
+                        if (isEditable && sortOrder == PlaylistSortOrder.CUSTOM && searchQuery.isBlank() && playlistTracks.size > 1 && !isMultiSelectMode) {
                             GlassIconButton(
                                 onClick = { isReorderMode = !isReorderMode },
-                                size = 36.dp
+                                size = 36.dp,
+                                testTag = "reorder_tracks_button"
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.SwapVert,
@@ -695,17 +981,20 @@ fun PlaylistDetailScreen(
                             }
                         }
 
-                        // Add Songs Button
-                        GlassIconButton(
-                            onClick = { isAddSongsSheetOpen = true },
-                            size = 36.dp
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Add songs to playlist",
-                                tint = FlinsCyan,
-                                modifier = Modifier.size(18.dp)
-                            )
+                        // Add Songs Button (owner only)
+                        if (isEditable) {
+                            GlassIconButton(
+                                onClick = { isAddSongsSheetOpen = true },
+                                size = 36.dp,
+                                testTag = "add_songs_button"
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "Add songs to playlist",
+                                    tint = FlinsCyan,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         // Sort Menu Button
@@ -763,21 +1052,23 @@ fun PlaylistDetailScreen(
                         ) {
                             EmptyState(
                                 title = "Playlist is empty",
-                                subtitle = "Add your favorite tracks to start curating your mix."
+                                subtitle = if (isEditable) "Add your favorite tracks to start curating your mix." else "No tracks were found in this playlist."
                             )
-                            Spacer(modifier = Modifier.height(14.dp))
-                            GlassButton(
-                                onClick = { isAddSongsSheetOpen = true },
-                                variant = GlassButtonVariant.PRIMARY
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = null,
-                                    tint = FlinsDarkBg,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Add Songs", style = FlinsTheme.typography.button, color = FlinsDarkBg)
+                            if (isEditable) {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                GlassButton(
+                                    onClick = { isAddSongsSheetOpen = true },
+                                    variant = GlassButtonVariant.PRIMARY
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = null,
+                                        tint = FlinsDarkBg,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Add Songs", style = FlinsTheme.typography.button, color = FlinsDarkBg)
+                                }
                             }
                         }
                     } else {
@@ -788,7 +1079,7 @@ fun PlaylistDetailScreen(
                     }
                 }
             } else {
-                itemsIndexed(displayedTracks, key = { _, track -> "${playlist.id}_${track.id}" }) { index, track ->
+                itemsIndexed(displayedTracks, key = { index, track -> "${playlist.id}_${index}_${track.id}" }) { index, track ->
                     val isSelected = selectedTrackIds.contains(track.id)
                     val isUnavailable = track.audioUrl.isNullOrBlank() && (track.id.startsWith("unavail") || track.durationSeconds <= 0)
 
@@ -811,14 +1102,14 @@ fun PlaylistDetailScreen(
                                     },
                                     onLongClick = {
                                         if (!isMultiSelectMode) {
-                                            activeContextTrack = track
+                                            activeContextTrackEntry = index to track
                                         }
                                     }
                                 ),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             // Multi-Select Checkbox
-                            if (isMultiSelectMode) {
+                            if (isMultiSelectMode && isEditable) {
                                 Checkbox(
                                     checked = isSelected,
                                     onCheckedChange = { checked ->
@@ -833,8 +1124,8 @@ fun PlaylistDetailScreen(
                                 )
                             }
 
-                            // Reorder Controls (when in reorder mode)
-                            if (isReorderMode && sortOrder == PlaylistSortOrder.CUSTOM && searchQuery.isBlank()) {
+                            // Reorder Controls (owner only, when in reorder mode)
+                            if (isEditable && isReorderMode && sortOrder == PlaylistSortOrder.CUSTOM && searchQuery.isBlank()) {
                                 Column(
                                     modifier = Modifier.padding(end = 4.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
@@ -896,10 +1187,12 @@ fun PlaylistDetailScreen(
                                     isLiked = likedTrackIds.contains(track.id),
                                     onLikeToggle = { onLikeToggle(track.id) },
                                     onMoreClick = {
-                                        activeContextTrack = track
+                                        activeContextTrackEntry = index to track
                                     },
                                     onArtistClick = if (onArtistClick != null) { { artistName ->
-                                        onArtistClick.invoke(Artist(id = "art_${artistName.lowercase().replace(" ", "_")}", name = artistName, artwork = track.artwork))
+                                        val validArtistId = track.artistId.takeIf { it.isNotBlank() && !it.startsWith("art_") }
+                                            ?: "art_${artistName.lowercase().replace(" ", "_")}"
+                                        onArtistClick.invoke(Artist(id = validArtistId, name = artistName, artwork = track.artwork))
                                     } } else null,
                                     onAlbumClick = if (onAlbumClick != null) { { albumTitle ->
                                         onAlbumClick.invoke(
@@ -1012,11 +1305,31 @@ private fun AddSongsPickerSheet(
     allTracks: List<Track>,
     playlist: Playlist,
     onAddTrack: (Track) -> Unit,
+    onSearchTracks: (suspend (String) -> List<Track>)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember { mutableStateOf("") }
     var duplicateTrackPrompt by remember { mutableStateOf<Track?>(null) }
+    var remoteResults by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var isSearchingRemote by remember { mutableStateOf(false) }
+
+    LaunchedEffect(query) {
+        val clean = query.trim()
+        if (clean.length < 2 || onSearchTracks == null) {
+            remoteResults = emptyList()
+            isSearchingRemote = false
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(350)
+        isSearchingRemote = true
+        remoteResults = try {
+            onSearchTracks(clean)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        isSearchingRemote = false
+    }
 
     // Duplicate Song Confirmation Dialog
     if (duplicateTrackPrompt != null) {
@@ -1032,7 +1345,7 @@ private fun AddSongsPickerSheet(
             },
             text = {
                 Text(
-                    text = "'${dupTrack.title}' is already in '${playlist.name}'. Do you want to skip or keep the existing song?",
+                    text = "'${dupTrack.title}' is already in '${playlist.name}'. Add another copy or skip?",
                     style = FlinsTheme.typography.bodyMedium,
                     color = FlinsTheme.colors.textSecondary
                 )
@@ -1040,10 +1353,11 @@ private fun AddSongsPickerSheet(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        onAddTrack(dupTrack)
                         duplicateTrackPrompt = null
                     }
                 ) {
-                    Text("Keep Existing", color = Color(0xFFF0F0F0), style = FlinsTheme.typography.button)
+                    Text("Add Anyway", color = Color(0xFFF0F0F0), style = FlinsTheme.typography.button)
                 }
             },
             dismissButton = {
@@ -1058,15 +1372,16 @@ private fun AddSongsPickerSheet(
         )
     }
 
-    val filteredTracks = remember(allTracks, query) {
+    val filteredTracks = remember(allTracks, remoteResults, query) {
         if (query.isBlank()) allTracks
         else {
             val q = query.trim().lowercase()
-            allTracks.filter {
+            val localMatches = allTracks.filter {
                 it.title.lowercase().contains(q) ||
                     it.artist.lowercase().contains(q) ||
                     it.album.lowercase().contains(q)
             }
+            (remoteResults + localMatches).distinctBy { it.id }
         }
     }
 
@@ -1136,6 +1451,14 @@ private fun AddSongsPickerSheet(
                             textStyle = FlinsTheme.typography.body.copy(color = FlinsTheme.colors.textPrimary),
                             cursorBrush = SolidColor(Color(0xFFBDBDBD)),
                             singleLine = true
+                        )
+                    }
+                    if (isSearchingRemote) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color(0xFFC0C0C0)
                         )
                     }
                 }

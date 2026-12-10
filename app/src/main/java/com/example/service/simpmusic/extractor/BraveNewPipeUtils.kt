@@ -28,11 +28,58 @@ internal fun List<Pair<Int, String>>.hasRequiredItags(): Boolean {
     return hasAudio && hasVideo
 }
 
+/**
+ * Audio playback only requires at least one compatible audio-only itag with a valid HTTP(S) URL.
+ */
+internal fun List<Pair<Int, String>>.hasPlayableAudioItags(): Boolean {
+    return any { (itag, url) ->
+        ITAG.isPlayableAudioItag(itag) && url.startsWith("http", ignoreCase = true)
+    }
+}
+
 private val streamHealthCheckClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
+        .dns(com.example.service.integrations.NetworkResilientDns)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
+}
+
+/**
+ * Validates the preferred audio candidate via a lightweight Range: bytes=0-0 probe
+ * using matched client headers so audio-only streams aren't falsely rejected by bare HEAD requests.
+ * Rejects explicit HTTP 4xx/5xx responses; allows fallback if probe itself only hit transient IO timeout.
+ */
+internal fun List<Pair<Int, String>>.headCheckPlayableAudioStream(): Boolean {
+    val audioCandidates = filter { (itag, url) ->
+        ITAG.isPlayableAudioItag(itag) && url.startsWith("http", ignoreCase = true)
+    }
+    if (audioCandidates.isEmpty()) return false
+    val ordered = ITAG.PREFERRED_AUDIO_ITAGS.mapNotNull { pref ->
+        audioCandidates.firstOrNull { it.first == pref }
+    } + audioCandidates.filterNot { candidate -> ITAG.PREFERRED_AUDIO_ITAGS.contains(candidate.first) }
+
+    var sawOnlyTimeout = false
+    for ((_, url) in ordered.take(2)) {
+        val probeResult = runCatching {
+            val headers = com.example.service.integrations.YouTubeStreamHeaders.buildRequestHeadersForUrl(url)
+            val reqBuilder = okhttp3.Request.Builder()
+                .url(url)
+                .get()
+                .addHeader("Range", "bytes=0-0")
+            headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+            streamHealthCheckClient.newCall(reqBuilder.build()).execute().use { response ->
+                response.code in 200..299
+            }
+        }
+        if (probeResult.getOrNull() == true) return true
+        val err = probeResult.exceptionOrNull()
+        if (err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException) {
+            sawOnlyTimeout = true
+        }
+    }
+    return sawOnlyTimeout
 }
 
 /**

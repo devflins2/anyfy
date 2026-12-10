@@ -538,12 +538,13 @@ object YtMusicParser {
                             ?: shelfHeader?.optJSONObject("musicShelfBasicHeaderRenderer")?.optJSONObject("title")
                             ?: shelfHeader?.optJSONObject("musicShelfHeaderRenderer")?.optJSONObject("title")
                     ).lowercase()
-                    if (shelfTitle.contains("song") || shelfTitle.contains("track") || topTracks.isEmpty()) {
+                    if (shelfTitle.contains("song") || shelfTitle.contains("track") || shelfTitle.contains("top") || topTracks.isEmpty()) {
                         val moreEp = extractBrowseEndpoint(
                             shelfHeader?.optJSONObject("musicShelfBasicHeaderRenderer")
                                 ?: shelfHeader?.optJSONObject("musicShelfHeaderRenderer")
                                 ?: shelfHeader
                         ) ?: extractBrowseEndpoint(shelf.optJSONObject("bottomEndpoint"))
+                            ?: extractBrowseEndpoint(shelf.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)?.optJSONObject("navigationEndpoint"))
                         if (songsBrowseEndpoint == null) songsBrowseEndpoint = moreEp
 
                         val contents = shelf.optJSONArray("contents") ?: JSONArray()
@@ -1102,7 +1103,8 @@ object YtMusicParser {
     }
 
     /**
-     * Parses public playlist tracks and pagination continuation token.
+     * Parses public, user-created, editable, and legacy YouTube Music playlist responses
+     * along with pagination continuation tokens.
      */
     fun parsePlaylistResponse(root: JSONObject, playlistId: String): YtPlaylist {
         var title = ""
@@ -1111,34 +1113,218 @@ object YtMusicParser {
         var artwork = ""
         var trackCount = 0
         var continuationToken: String? = null
+        var isEditable: Boolean? = null
+        var isSavedInLibrary: Boolean? = null
         val tracks = mutableListOf<YtTrack>()
 
         try {
-            val header = root.optJSONObject("header")
-            val detailHeader = header?.optJSONObject("musicDetailHeaderRenderer")
-                ?: header?.optJSONObject("musicResponsiveHeaderRenderer")
-                ?: header?.optJSONObject("musicEditablePlaylistDetailHeaderRenderer")
-                    ?.optJSONObject("header")
-                    ?.optJSONObject("musicDetailHeaderRenderer")
-                ?: header?.optJSONObject("musicEditablePlaylistDetailHeaderRenderer")
-                    ?.optJSONObject("header")
-                    ?.optJSONObject("musicResponsiveHeaderRenderer")
+            val headerCandidates = mutableListOf<JSONObject>()
+            var editableWrapper: JSONObject? = null
+            var detailHeader: JSONObject? = null
 
-            if (detailHeader != null) {
-                title = extractRunsText(detailHeader.optJSONObject("title"))
-                description = extractRunsText(detailHeader.optJSONObject("description"))
+            fun inspectHeaderContainer(container: JSONObject?) {
+                if (container == null) return
+                headerCandidates.add(container)
 
-                val subtitleRuns = detailHeader.optJSONObject("subtitle")?.optJSONArray("runs") ?: JSONArray()
-                for (k in 0 until subtitleRuns.length()) {
-                    val text = subtitleRuns.optJSONObject(k)?.optString("text", "") ?: continue
-                    if (k == 0 && text.isNotBlank()) author = text
-                    if (text.contains("song") || text.contains("track")) {
-                        trackCount = text.filter { it.isDigit() }.toIntOrNull() ?: 0
+                val ed = container.optJSONObject("musicEditablePlaylistDetailHeaderRenderer")
+                    ?: container.optJSONObject("musicEditablePlaylistHeaderRenderer")
+                    ?: container.takeIf { it.has("editHeader") }
+                if (ed != null) {
+                    if (editableWrapper == null) editableWrapper = ed
+                    headerCandidates.add(ed)
+                    ed.optJSONObject("header")?.let { edHdr ->
+                        headerCandidates.add(edHdr)
+                        listOf(
+                            "musicResponsiveHeaderRenderer",
+                            "musicDetailHeaderRenderer",
+                            "musicVisualHeaderRenderer",
+                            "musicHeaderRenderer",
+                            "musicImmersiveHeaderRenderer",
+                            "playlistHeaderRenderer",
+                            "pageHeaderRenderer"
+                        ).forEach { key ->
+                            edHdr.optJSONObject(key)?.let { inner ->
+                                if (detailHeader == null) detailHeader = inner
+                                headerCandidates.add(inner)
+                            }
+                        }
+                    }
+                    ed.optJSONObject("editHeader")?.let { editHdr ->
+                        headerCandidates.add(editHdr)
+                        listOf(
+                            "musicPlaylistEditHeaderRenderer",
+                            "musicEditablePlaylistDetailHeaderRenderer",
+                            "musicEditablePlaylistHeaderRenderer",
+                            "musicResponsiveHeaderRenderer",
+                            "musicDetailHeaderRenderer"
+                        ).forEach { key ->
+                            editHdr.optJSONObject(key)?.let { inner ->
+                                headerCandidates.add(inner)
+                                inner.optJSONObject("header")?.let { nestedHdr ->
+                                    headerCandidates.add(nestedHdr)
+                                }
+                            }
+                        }
                     }
                 }
 
-                val thumbArray = extractThumbnails(detailHeader) ?: extractThumbnails(header)
+                listOf(
+                    "musicResponsiveHeaderRenderer",
+                    "musicDetailHeaderRenderer",
+                    "musicVisualHeaderRenderer",
+                    "musicHeaderRenderer",
+                    "musicImmersiveHeaderRenderer",
+                    "playlistHeaderRenderer",
+                    "pageHeaderRenderer"
+                ).forEach { key ->
+                    container.optJSONObject(key)?.let { inner ->
+                        if (detailHeader == null) detailHeader = inner
+                        headerCandidates.add(inner)
+                    }
+                }
+            }
+
+            fun scanSectionArrayForHeaders(arr: JSONArray?) {
+                if (arr == null) return
+                for (idx in 0 until arr.length()) {
+                    val sec = arr.optJSONObject(idx) ?: continue
+                    inspectHeaderContainer(sec)
+                    sec.optJSONObject("itemSectionRenderer")?.let { itemSec ->
+                        inspectHeaderContainer(itemSec)
+                        scanSectionArrayForHeaders(itemSec.optJSONArray("contents"))
+                    }
+                    sec.optJSONObject("musicPlaylistShelfRenderer")?.optJSONObject("header")?.let {
+                        inspectHeaderContainer(it)
+                    }
+                    sec.optJSONObject("musicShelfRenderer")?.optJSONObject("header")?.let {
+                        inspectHeaderContainer(it)
+                    }
+                }
+            }
+
+            val rootHeader = root.optJSONObject("header")
+            inspectHeaderContainer(rootHeader)
+
+            val twoCol = root.optJSONObject("contents")?.optJSONObject("twoColumnBrowseResultsRenderer")
+            val singleCol = root.optJSONObject("contents")?.optJSONObject("singleColumnBrowseResultsRenderer")
+            inspectHeaderContainer(twoCol?.optJSONObject("header"))
+            inspectHeaderContainer(singleCol?.optJSONObject("header"))
+            twoCol?.optJSONObject("secondaryContents")?.optJSONObject("sectionListRenderer")?.let { secList ->
+                inspectHeaderContainer(secList.optJSONObject("header"))
+                scanSectionArrayForHeaders(secList.optJSONArray("contents"))
+            }
+
+            val tabs = twoCol?.optJSONArray("tabs") ?: singleCol?.optJSONArray("tabs")
+            if (tabs != null) {
+                for (t in 0 until tabs.length()) {
+                    val tabContent = tabs.optJSONObject(t)?.optJSONObject("tabRenderer")?.optJSONObject("content") ?: continue
+                    inspectHeaderContainer(tabContent)
+                    tabContent.optJSONObject("sectionListRenderer")?.let { secList ->
+                        inspectHeaderContainer(secList.optJSONObject("header"))
+                        scanSectionArrayForHeaders(secList.optJSONArray("contents"))
+                    }
+                }
+            }
+
+            if (editableWrapper != null) {
+                isEditable = true
+                isSavedInLibrary = true
+            }
+
+            // Pick best non-generic title across all located header/editHeader renderers
+            for (candidate in headerCandidates) {
+                val extracted = extractHeaderTitleText(candidate)
+                if (extracted.isNotBlank() && !YtPlaylist.isGenericTitle(extracted)) {
+                    title = extracted
+                    break
+                } else if (title.isBlank() && extracted.isNotBlank()) {
+                    title = extracted
+                }
+            }
+
+            if (detailHeader != null) {
+                description = extractFlexibleText(detailHeader?.opt("description"))
+                    .ifBlank {
+                        headerCandidates.firstNotNullOfOrNull {
+                            extractFlexibleText(it.opt("description")).takeIf { d -> d.isNotBlank() }
+                        }.orEmpty()
+                    }
+
+                // Extract creator / owner name (facepile, straplineTextOne, bylineText, ownerText, subtitle runs)
+                val resolvedAuthor = headerCandidates.firstNotNullOfOrNull {
+                    extractPlaylistAuthor(it).takeIf { a -> a.isNotBlank() }
+                }.orEmpty()
+                if (resolvedAuthor.isNotBlank()) {
+                    author = resolvedAuthor
+                }
+
+                for (hdr in listOfNotNull(detailHeader) + headerCandidates) {
+                    val subtitleText = extractFlexibleText(hdr.opt("subtitle"))
+                    val secondSubtitleText = extractFlexibleText(hdr.opt("secondSubtitle"))
+                    val parsedSubCount = extractPlaylistTrackCountFromText(secondSubtitleText)
+                        .takeIf { it > 0 }
+                        ?: extractPlaylistTrackCountFromText(subtitleText)
+                    if (parsedSubCount > 0) {
+                        trackCount = parsedSubCount
+                        break
+                    }
+                }
+
+                val thumbArray = extractThumbnails(detailHeader)
+                    ?: headerCandidates.firstNotNullOfOrNull { extractThumbnails(it) }
+                    ?: extractThumbnails(rootHeader)
                 artwork = extractHighResArtwork(thumbArray)
+
+                // Check buttons & menu on header if editableWrapper wasn't explicitly set
+                val ownershipHints = detectPlaylistOwnershipFromHeader(detailHeader!!, editableWrapper)
+                if (isEditable == null && ownershipHints.first != null) {
+                    isEditable = ownershipHints.first
+                }
+                if (isSavedInLibrary == null && ownershipHints.second != null) {
+                    isSavedInLibrary = ownershipHints.second
+                }
+            } else if (headerCandidates.isNotEmpty()) {
+                val thumbArray = headerCandidates.firstNotNullOfOrNull { extractThumbnails(it) } ?: extractThumbnails(rootHeader)
+                artwork = extractHighResArtwork(thumbArray)
+                val resolvedAuthor = headerCandidates.firstNotNullOfOrNull {
+                    extractPlaylistAuthor(it).takeIf { a -> a.isNotBlank() }
+                }.orEmpty()
+                if (resolvedAuthor.isNotBlank()) author = resolvedAuthor
+            }
+
+            // Secondary title fallbacks: sidebar playlistSidebarPrimaryInfoRenderer & microformatDataRenderer
+            if (YtPlaylist.isGenericTitle(title)) {
+                val sidebarItems = root.optJSONObject("sidebar")
+                    ?.optJSONObject("playlistSidebarRenderer")
+                    ?.optJSONArray("items")
+                if (sidebarItems != null) {
+                    for (s in 0 until sidebarItems.length()) {
+                        val primary = sidebarItems.optJSONObject(s)
+                            ?.optJSONObject("playlistSidebarPrimaryInfoRenderer") ?: continue
+                        val sidebarTitle = extractFlexibleText(primary.opt("title"))
+                        if (sidebarTitle.isNotBlank() && !YtPlaylist.isGenericTitle(sidebarTitle)) {
+                            title = sidebarTitle
+                            if (artwork.isBlank()) {
+                                artwork = extractHighResArtwork(extractThumbnails(primary))
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (YtPlaylist.isGenericTitle(title)) {
+                val microTitle = root.optJSONObject("microformat")
+                    ?.optJSONObject("microformatDataRenderer")
+                    ?.optString("title", "")
+                    ?.trim()
+                    ?.removeSuffix(" - YouTube Music")
+                    ?.removeSuffix(" - YouTube")
+                    ?.trim()
+                    .orEmpty()
+                if (microTitle.isNotBlank() && !YtPlaylist.isGenericTitle(microTitle)) {
+                    title = microTitle
+                }
             }
 
             // Playlist tracks
@@ -1146,7 +1332,15 @@ object YtMusicParser {
             for (i in 0 until sectionList.length()) {
                 val section = sectionList.optJSONObject(i) ?: continue
                 val shelf = section.optJSONObject("musicPlaylistShelfRenderer")
-                    ?: section.optJSONObject("musicShelfRenderer") ?: continue
+                    ?: section.optJSONObject("musicShelfRenderer")
+                    ?: section.optJSONObject("itemSectionRenderer")
+                        ?.optJSONArray("contents")
+                        ?.optJSONObject(0)
+                        ?.let { inner ->
+                            inner.optJSONObject("musicPlaylistShelfRenderer")
+                                ?: inner.optJSONObject("musicShelfRenderer")
+                        }
+                    ?: continue
 
                 val contents = shelf.optJSONArray("contents") ?: JSONArray()
                 for (j in 0 until contents.length()) {
@@ -1161,8 +1355,22 @@ object YtMusicParser {
                         ?.optJSONObject("nextContinuationData")
                         ?.optString("continuation")
                 }
+                if (continuationToken.isNullOrBlank() && contents.length() > 0) {
+                    val lastItem = contents.optJSONObject(contents.length() - 1)
+                    val tok = lastItem?.optJSONObject("continuationItemRenderer")
+                        ?.optJSONObject("continuationEndpoint")
+                        ?.optJSONObject("continuationCommand")
+                        ?.optString("token")
+                    if (!tok.isNullOrBlank()) continuationToken = tok
+                }
             }
         } catch (_: Exception) {}
+
+        val cleanId = playlistId.removePrefix("VL")
+        if (cleanId.equals("LM", ignoreCase = true) || cleanId.equals("FEmusic_liked_videos", ignoreCase = true)) {
+            isEditable = false
+            isSavedInLibrary = false
+        }
 
         return YtPlaylist(
             id = playlistId,
@@ -1172,8 +1380,175 @@ object YtMusicParser {
             artwork = artwork,
             trackCount = if (trackCount > 0) trackCount else tracks.size,
             tracks = tracks,
-            continuationToken = continuationToken
+            continuationToken = continuationToken,
+            isEditable = isEditable,
+            isSavedInLibrary = isSavedInLibrary
         )
+    }
+
+    private fun extractFlexibleText(raw: Any?): String {
+        return when (raw) {
+            is String -> raw.trim()
+            is JSONObject -> {
+                val fromRuns = extractRunsText(raw)
+                if (fromRuns.isNotBlank()) return fromRuns
+                raw.optJSONObject("dynamicTextViewModel")?.let { dtv ->
+                    val inner = extractFlexibleText(dtv.opt("text"))
+                    if (inner.isNotBlank()) return inner
+                }
+                raw.optJSONObject("text")?.let { txt ->
+                    val inner = extractFlexibleText(txt)
+                    if (inner.isNotBlank()) return inner
+                }
+                raw.optString("content", "").trim()
+            }
+            is JSONArray -> {
+                val sb = StringBuilder()
+                for (i in 0 until raw.length()) {
+                    sb.append(raw.optJSONObject(i)?.optString("text", "").orEmpty())
+                }
+                sb.toString().trim()
+            }
+            else -> ""
+        }
+    }
+
+    private fun extractHeaderTitleText(headerObj: JSONObject): String {
+        val candidates = listOf(
+            extractFlexibleText(headerObj.opt("title")),
+            extractFlexibleText(headerObj.opt("titleText")),
+            extractFlexibleText(headerObj.opt("headline")),
+            extractFlexibleText(headerObj.opt("flexTitle")),
+            headerObj.optString("pageTitle", "").trim(),
+            extractFlexibleText(
+                headerObj.optJSONObject("content")
+                    ?.optJSONObject("pageHeaderViewModel")
+                    ?.opt("title")
+            ),
+            extractFlexibleText(
+                headerObj.optJSONObject("editHeader")
+                    ?.optJSONObject("musicPlaylistEditHeaderRenderer")
+                    ?.opt("title")
+            ),
+            extractFlexibleText(
+                headerObj.optJSONObject("editHeader")
+                    ?.optJSONObject("musicEditablePlaylistDetailHeaderRenderer")
+                    ?.optJSONObject("header")
+                    ?.optJSONObject("musicResponsiveHeaderRenderer")
+                    ?.opt("title")
+            ),
+            extractFlexibleText(
+                headerObj.optJSONObject("editHeader")
+                    ?.optJSONObject("musicEditablePlaylistDetailHeaderRenderer")
+                    ?.optJSONObject("header")
+                    ?.optJSONObject("musicDetailHeaderRenderer")
+                    ?.opt("title")
+            )
+        )
+        return candidates.firstOrNull { it.isNotBlank() && !YtPlaylist.isGenericTitle(it) }
+            ?: candidates.firstOrNull { it.isNotBlank() }.orEmpty()
+    }
+
+    private fun extractPlaylistAuthor(detailHeader: JSONObject): String {
+        val ignoredTokens = setOf("playlist", "public", "private", "unlisted", "views", "songs", "tracks", "videos", "•", "-", "|")
+        fun firstMeaningfulRun(obj: JSONObject?): String {
+            val runs = obj?.optJSONArray("runs") ?: return extractFlexibleText(obj).takeIf { txt ->
+                val low = txt.lowercase()
+                txt.isNotBlank() && low !in ignoredTokens &&
+                    !low.matches(Regex("""^\d[\d,]*\s*(?:songs?|tracks?|videos?|views?)$""")) &&
+                    !low.matches(Regex("""^\d{4}$"""))
+            }.orEmpty()
+            for (k in 0 until runs.length()) {
+                val text = runs.optJSONObject(k)?.optString("text", "")?.trim().orEmpty()
+                if (text.isBlank()) continue
+                val low = text.lowercase()
+                if (low in ignoredTokens) continue
+                if (low.matches(Regex("""^\d[\d,]*\s*(?:songs?|tracks?|videos?|views?)$"""))) continue
+                if (low.matches(Regex("""^\d{4}$"""))) continue
+                return text
+            }
+            return ""
+        }
+
+        val facepileAuthor = detailHeader.optJSONObject("facepile")
+            ?.optJSONObject("avatarStackViewModel")
+            ?.let { vm ->
+                vm.optJSONObject("text")?.optString("content", "")?.trim().orEmpty()
+                    .ifBlank {
+                        vm.optJSONObject("rendererContext")
+                            ?.optJSONObject("accessibilityContext")
+                            ?.optString("label", "")?.trim().orEmpty()
+                    }
+            }.orEmpty()
+        if (facepileAuthor.isNotBlank() && facepileAuthor.lowercase() !in ignoredTokens) {
+            return facepileAuthor
+        }
+
+        val fromStrapline = firstMeaningfulRun(detailHeader.optJSONObject("straplineTextOne"))
+            .ifBlank { firstMeaningfulRun(detailHeader.optJSONObject("strapline")) }
+            .ifBlank { firstMeaningfulRun(detailHeader.optJSONObject("bylineText")) }
+            .ifBlank { firstMeaningfulRun(detailHeader.optJSONObject("ownerText")) }
+        if (fromStrapline.isNotBlank()) return fromStrapline
+
+        return firstMeaningfulRun(detailHeader.optJSONObject("subtitle"))
+    }
+
+    private fun detectPlaylistOwnershipFromHeader(
+        detailHeader: JSONObject,
+        editableWrapper: JSONObject?
+    ): Pair<Boolean?, Boolean?> {
+        if (editableWrapper != null) return true to true
+        var editable: Boolean? = null
+        var saved: Boolean? = null
+
+        val buttons = detailHeader.optJSONArray("buttons")
+        if (buttons != null) {
+            for (i in 0 until buttons.length()) {
+                val btnObj = buttons.optJSONObject(i) ?: continue
+                val toggleBtn = btnObj.optJSONObject("toggleButtonRenderer")
+                if (toggleBtn != null) {
+                    val defaultEp = toggleBtn.optJSONObject("defaultServiceEndpoint")
+                    val toggledEp = toggleBtn.optJSONObject("toggledServiceEndpoint")
+                    if (defaultEp?.has("likeEndpoint") == true || toggledEp?.has("likeEndpoint") == true) {
+                        saved = toggleBtn.optBoolean("isToggled", false)
+                        if (editable == null) editable = false
+                    }
+                }
+                val btnText = btnObj.toString().lowercase()
+                if (btnText.contains("editplaylist") || btnText.contains("playlisteditor") || btnText.contains("deleteplaylist")) {
+                    editable = true
+                    saved = true
+                }
+            }
+        }
+
+        val menuItems = detailHeader.optJSONObject("menu")
+            ?.optJSONObject("menuRenderer")
+            ?.optJSONArray("items")
+            ?: buttons
+                ?.let { arr ->
+                    var found: JSONArray? = null
+                    for (i in 0 until arr.length()) {
+                        found = arr.optJSONObject(i)?.optJSONObject("menuRenderer")?.optJSONArray("items")
+                        if (found != null) break
+                    }
+                    found
+                }
+
+        if (menuItems != null) {
+            val menuStr = menuItems.toString().lowercase()
+            if (menuStr.contains("delete playlist") || menuStr.contains("edit playlist") || menuStr.contains("deleteplaylistendpoint")) {
+                editable = true
+                saved = true
+            } else if (menuStr.contains("remove playlist from library") || menuStr.contains("remove from library")) {
+                if (editable == null) editable = false
+                saved = true
+            } else if (menuStr.contains("save playlist") || menuStr.contains("add playlist to library") || menuStr.contains("add to library")) {
+                if (editable == null) editable = false
+                if (saved == null) saved = false
+            }
+        }
+        return editable to saved
     }
 
     /**
@@ -1279,8 +1654,10 @@ object YtMusicParser {
         fallbackArtwork: String = ""
     ): YtTrack? {
         var videoId = item.optString("videoId").takeIf { isValidVideoId(it) }
+        val playlistItemData = item.optJSONObject("playlistItemData")
+        val setVideoId = playlistItemData?.optString("playlistSetVideoId")?.takeIf { it.isNotBlank() }
         if (videoId == null) {
-            videoId = item.optJSONObject("playlistItemData")?.optString("videoId")
+            videoId = playlistItemData?.optString("videoId")
         }
         if (!isValidVideoId(videoId)) {
             videoId = item.optJSONObject("doubleTapCommand")
@@ -1330,7 +1707,7 @@ object YtMusicParser {
         var artistId = ""
         var albumName = fallbackAlbum
         var albumId = ""
-        var durationSec = 180
+        var durationSec = 0
 
         val artistNames = mutableListOf<String>()
         if (flexCols.length() > 1) {
@@ -1369,8 +1746,9 @@ object YtMusicParser {
                     if (lower != "song" && lower != "video" && lower != "single" && lower != "album" && lower != "ep" &&
                         !lower.contains("views") && !lower.contains("plays")
                     ) {
-                        if (text.matches(Regex("""^\d+:\d+$""")) || text.matches(Regex("""^\d+:\d+:\d+$"""))) {
-                            durationSec = parseDurationSeconds(text)
+                        if (text.matches(Regex("""^\d+:\d{2}(:\d{2})?$"""))) {
+                            val parsedDur = parseDurationSeconds(text)
+                            if (parsedDur > 0) durationSec = parsedDur
                         } else if (artistNames.isEmpty()) {
                             val clean = cleanArtistName(text)
                             if (clean != "YouTube Music") artistNames.add(clean) else artistNames.add(text)
@@ -1386,16 +1764,20 @@ object YtMusicParser {
         }
         artistName = cleanArtistName(artistName)
 
-        // Duration from fixedColumns if available
+        // Duration from fixedColumns (supports both FixedColumnRenderer and FlexColumnRenderer)
         val fixedCols = item.optJSONArray("fixedColumns")
-        if (fixedCols != null && fixedCols.length() > 0) {
-            val durText = extractRunsText(
-                fixedCols.optJSONObject(0)
-                    ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
-                    ?.optJSONObject("text")
-            )
-            val parsedDur = parseDurationSeconds(durText)
-            if (parsedDur > 0) durationSec = parsedDur
+        if (fixedCols != null) {
+            for (fc in 0 until fixedCols.length()) {
+                val fixedObj = fixedCols.optJSONObject(fc) ?: continue
+                val colRenderer = fixedObj.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
+                    ?: fixedObj.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                val durText = extractRunsText(colRenderer?.optJSONObject("text"))
+                val parsedDur = parseDurationSeconds(durText)
+                if (parsedDur > 0) {
+                    durationSec = parsedDur
+                    break
+                }
+            }
         }
 
         // Artwork
@@ -1418,7 +1800,8 @@ object YtMusicParser {
             albumId = albumId,
             artwork = artwork,
             bannerArtwork = bannerArtwork,
-            durationSeconds = durationSec
+            durationSeconds = durationSec,
+            setVideoId = setVideoId
         )
     }
 
@@ -1448,6 +1831,10 @@ object YtMusicParser {
 
         val subtitle = extractRunsText(item.optJSONObject("subtitle"))
         val cleanArtist = cleanArtistName(subtitle)
+        val parsedSubDur = subtitle.split("•")
+            .map { it.trim() }
+            .firstOrNull { it.matches(Regex("""^\d+:\d{2}(:\d{2})?$""")) }
+            ?.let { parseDurationSeconds(it) } ?: 0
         val thumbnails = extractThumbnails(item)
 
         val artwork = extractHighResArtwork(thumbnails, videoId)
@@ -1465,7 +1852,7 @@ object YtMusicParser {
             artist = cleanArtist,
             artwork = artwork,
             bannerArtwork = bannerArtwork,
-            durationSeconds = 200
+            durationSeconds = parsedSubDur
         )
     }
 
@@ -1655,24 +2042,47 @@ object YtMusicParser {
         )
     }
 
-    fun parseTwoRowPlaylist(item: JSONObject): YtPlaylist? {
-        val title = extractRunsText(item.optJSONObject("title"))
-        if (title.isBlank()) return null
-        val browseId = item.optJSONObject("navigationEndpoint")
-            ?.optJSONObject("browseEndpoint")
-            ?.optString("browseId") ?: ""
+    fun extractPlaylistTrackCountFromText(text: String): Int {
+        if (text.isBlank()) return 0
+        val match = Regex("""(\d[\d,]*)\s+(?:songs?|tracks?|videos?|items?)""", RegexOption.IGNORE_CASE).find(text)
+            ?: return 0
+        return match.groupValues[1].replace(",", "").toIntOrNull() ?: 0
+    }
 
-        val subtitle = extractRunsText(item.optJSONObject("subtitle"))
-        val thumbnails = item.optJSONObject("thumbnailRenderer")
-            ?.optJSONObject("musicThumbnailRenderer")
-            ?.optJSONObject("thumbnail")
-            ?.optJSONArray("thumbnails")
+    fun parseTwoRowPlaylist(item: JSONObject): YtPlaylist? {
+        val title = extractFlexibleText(item.opt("title"))
+        if (title.isBlank()) return null
+        val navEndpoint = item.optJSONObject("navigationEndpoint")
+        val titleEndpoint = item.optJSONObject("title")
+            ?.optJSONArray("runs")
+            ?.optJSONObject(0)
+            ?.optJSONObject("navigationEndpoint")
+        val onTapEndpoint = item.optJSONObject("onTap")
+        val overlayPlayEp = item.optJSONObject("thumbnailOverlay")
+            ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("musicPlayButtonRenderer")
+            ?.optJSONObject("playNavigationEndpoint")
+        val browseId = navEndpoint
+            ?.optJSONObject("browseEndpoint")
+            ?.optString("browseId")
+            ?.takeIf { it.isNotBlank() }
+            ?: titleEndpoint?.optJSONObject("browseEndpoint")?.optString("browseId")?.takeIf { it.isNotBlank() }
+            ?: onTapEndpoint?.optJSONObject("browseEndpoint")?.optString("browseId")?.takeIf { it.isNotBlank() }
+            ?: navEndpoint?.optJSONObject("watchPlaylistEndpoint")?.optString("playlistId")?.takeIf { it.isNotBlank() }
+            ?: overlayPlayEp?.optJSONObject("watchPlaylistEndpoint")?.optString("playlistId")
+            ?: ""
+
+        val subtitle = extractFlexibleText(item.opt("subtitle"))
+        val parsedCount = extractPlaylistTrackCountFromText(subtitle)
+        val thumbnails = extractThumbnails(item)
 
         return YtPlaylist(
             id = browseId,
             title = title,
             author = subtitle.ifBlank { "YouTube Music" },
-            artwork = extractHighResArtwork(thumbnails)
+            artwork = extractHighResArtwork(thumbnails),
+            trackCount = parsedCount
         )
     }
 
@@ -1709,7 +2119,9 @@ object YtMusicParser {
 
     private fun parseResponsivePlaylist(item: JSONObject): YtPlaylist? {
         val flexCols = item.optJSONArray("flexColumns") ?: return null
-        val title = extractRunsText(flexCols.optJSONObject(0)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"))
+        val title = extractFlexibleText(
+            flexCols.optJSONObject(0)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.opt("text")
+        )
         if (title.isBlank()) return null
 
         val browseId = flexCols.optJSONObject(0)
@@ -1719,11 +2131,26 @@ object YtMusicParser {
             ?.optJSONObject(0)
             ?.optJSONObject("navigationEndpoint")
             ?.optJSONObject("browseEndpoint")
-            ?.optString("browseId") ?: ""
+            ?.optString("browseId")
+            ?.takeIf { it.isNotBlank() }
+            ?: item.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("browseEndpoint")
+                ?.optString("browseId")
+                ?.takeIf { it.isNotBlank() }
+            ?: item.optJSONObject("onTap")
+                ?.optJSONObject("browseEndpoint")
+                ?.optString("browseId")
+            ?: ""
 
         val author = if (flexCols.length() > 1) {
             extractRunsText(flexCols.optJSONObject(1)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"))
         } else "YouTube Music"
+        val secondCol = if (flexCols.length() > 2) {
+            extractRunsText(flexCols.optJSONObject(2)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"))
+        } else ""
+        val parsedCount = extractPlaylistTrackCountFromText(secondCol)
+            .takeIf { it > 0 }
+            ?: extractPlaylistTrackCountFromText(author)
 
         val thumbnails = item.optJSONObject("thumbnail")
             ?.optJSONObject("musicThumbnailRenderer")
@@ -1734,7 +2161,8 @@ object YtMusicParser {
             id = browseId,
             title = title,
             author = author,
-            artwork = extractHighResArtwork(thumbnails)
+            artwork = extractHighResArtwork(thumbnails),
+            trackCount = parsedCount
         )
     }
 
@@ -1961,15 +2389,37 @@ object YtMusicParser {
         return if (!browseId.isNullOrBlank()) Pair(browseId, params) else null
     }
 
-    private fun parseDurationSeconds(timer: String): Int {
-        if (timer.isBlank()) return 180
-        val parts = timer.split(":")
-        return when (parts.size) {
-            3 -> (parts[0].toIntOrNull() ?: 0) * 3600 + (parts[1].toIntOrNull() ?: 0) * 60 + (parts[2].toIntOrNull() ?: 0)
-            2 -> (parts[0].toIntOrNull() ?: 0) * 60 + (parts[1].toIntOrNull() ?: 0)
-            1 -> parts[0].toIntOrNull() ?: 180
-            else -> 180
+    fun parseDurationSeconds(timer: String): Int {
+        val clean = timer.trim()
+        if (clean.isBlank()) return 0
+
+        // Support ISO-8601 durations (e.g. PT3M45S, PT1H2M3S)
+        if (clean.startsWith("PT", ignoreCase = true)) {
+            val isoMatch = Regex("""^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$""", RegexOption.IGNORE_CASE).matchEntire(clean)
+            if (isoMatch != null) {
+                val h = isoMatch.groupValues[1].toIntOrNull() ?: 0
+                val m = isoMatch.groupValues[2].toIntOrNull() ?: 0
+                val s = isoMatch.groupValues[3].toIntOrNull() ?: 0
+                return h * 3600 + m * 60 + s
+            }
         }
+
+        if (clean.contains(":")) {
+            val parts = clean.split(":").map { it.trim() }
+            if (parts.any { it.toIntOrNull() == null }) return 0
+            return when (parts.size) {
+                3 -> parts[0].toInt() * 3600 + parts[1].toInt() * 60 + parts[2].toInt()
+                2 -> parts[0].toInt() * 60 + parts[1].toInt()
+                else -> 0
+            }
+        }
+
+        // Only accept explicit second unit strings ("45s"), never raw bare digits like track numbers ("3")
+        val secMatch = Regex("""^(\d+)s$""", RegexOption.IGNORE_CASE).matchEntire(clean)
+        if (secMatch != null) {
+            return secMatch.groupValues[1].toIntOrNull() ?: 0
+        }
+        return 0
     }
 
     /**
@@ -2102,61 +2552,179 @@ object YtMusicParser {
     }
 
     /**
-     * Parses playlists from FEmusic_liked_playlists gridRenderer or musicShelfRenderer.
+     * Parses playlists from FEmusic_liked_playlists / FEmusic_library_corpus_playlists
+     * across gridRenderer, musicShelfRenderer, musicCarouselShelfRenderer, itemSectionRenderer,
+     * lockupViewModel, gridPlaylistRenderer, and continuation payloads.
      */
     fun parseLibraryPlaylists(root: JSONObject): List<YtPlaylist> {
         val playlists = mutableListOf<YtPlaylist>()
         try {
-            val sectionListContents = optSectionListContents(root)
-            for (i in 0 until sectionListContents.length()) {
-                val section = sectionListContents.optJSONObject(i) ?: continue
+            fun resolveMenuEditability(itemObj: JSONObject): Boolean? {
+                val menuStr = itemObj.optJSONObject("menu")?.toString()?.lowercase().orEmpty()
+                return when {
+                    menuStr.contains("delete playlist") || menuStr.contains("edit playlist") || menuStr.contains("deleteplaylistendpoint") -> true
+                    menuStr.contains("remove from library") || menuStr.contains("remove playlist from library") -> false
+                    else -> null
+                }
+            }
 
-                // Check gridRenderer items (standard for FEmusic_liked_playlists)
-                val grid = section.optJSONObject("gridRenderer")
-                if (grid != null) {
-                    val items = grid.optJSONArray("items") ?: JSONArray()
-                    for (j in 0 until items.length()) {
-                        val twoRow = items.optJSONObject(j)?.optJSONObject("musicTwoRowItemRenderer") ?: continue
-                        val title = extractRunsText(twoRow.optJSONObject("title"))
-                        if (title.isBlank()) continue
-
-                        val browseId = twoRow.optJSONObject("navigationEndpoint")
-                            ?.optJSONObject("browseEndpoint")
-                            ?.optString("browseId", "") ?: ""
-
-                        if (browseId.isBlank() || title.equals("New playlist", ignoreCase = true) || title.equals("Create playlist", ignoreCase = true)) {
-                            continue
+            fun parseLibraryItemContainer(elem: JSONObject) {
+                elem.optJSONObject("musicTwoRowItemRenderer")?.let { twoRow ->
+                    val parsed = parseTwoRowPlaylist(twoRow) ?: return@let
+                    if (parsed.id.isBlank() || YtPlaylist.isGenericTitle(parsed.title)) return@let
+                    if (parsed.title.equals("Create playlist", ignoreCase = true)) return@let
+                    playlists.add(
+                        parsed.copy(
+                            isEditable = resolveMenuEditability(twoRow) ?: parsed.isEditable,
+                            isSavedInLibrary = true
+                        )
+                    )
+                    return
+                }
+                elem.optJSONObject("musicResponsiveListItemRenderer")?.let { resp ->
+                    parseResponsivePlaylist(resp)?.let { pl ->
+                        if (pl.id.isNotBlank() && !YtPlaylist.isGenericTitle(pl.title) &&
+                            !pl.title.equals("Create playlist", ignoreCase = true)
+                        ) {
+                            playlists.add(
+                                pl.copy(
+                                    isEditable = resolveMenuEditability(resp) ?: pl.isEditable,
+                                    isSavedInLibrary = true
+                                )
+                            )
                         }
-
-                        val author = extractRunsText(twoRow.optJSONObject("subtitle"))
-                        val thumbnails = twoRow.optJSONObject("thumbnailRenderer")
-                            ?.optJSONObject("musicThumbnailRenderer")
-                            ?.optJSONObject("thumbnail")
-                            ?.optJSONArray("thumbnails")
-
+                    }
+                    return
+                }
+                elem.optJSONObject("lockupViewModel")?.let { lockup ->
+                    val title = lockup.optJSONObject("metadata")
+                        ?.optJSONObject("lockupMetadataViewModel")
+                        ?.optJSONObject("title")
+                        ?.let { extractFlexibleText(it) }
+                        .orEmpty()
+                    val browseId = lockup.optJSONObject("rendererContext")
+                        ?.optJSONObject("commandContext")
+                        ?.optJSONObject("onTap")
+                        ?.optJSONObject("innertubeCommand")
+                        ?.optJSONObject("browseEndpoint")
+                        ?.optString("browseId", "")
+                        .orEmpty()
+                        .ifBlank { lockup.optString("contentId", "").trim() }
+                    if (browseId.isNotBlank() && !YtPlaylist.isGenericTitle(title)) {
+                        val thumbArray = lockup.optJSONObject("contentImage")
+                            ?.optJSONObject("collectionThumbnailViewModel")
+                            ?.optJSONObject("primaryThumbnail")
+                            ?.optJSONObject("thumbnailViewModel")
+                            ?.optJSONObject("image")
+                            ?.optJSONArray("sources")
+                            ?: extractThumbnails(lockup)
                         playlists.add(
                             YtPlaylist(
                                 id = browseId,
                                 title = title,
-                                author = author.ifBlank { "YouTube Music" },
-                                artwork = extractHighResArtwork(thumbnails)
+                                artwork = extractHighResArtwork(thumbArray),
+                                isSavedInLibrary = true
+                            )
+                        )
+                    }
+                    return
+                }
+                elem.optJSONObject("gridPlaylistRenderer")?.let { gpl ->
+                    val plId = gpl.optString("playlistId", "").trim()
+                    val title = extractFlexibleText(gpl.opt("title"))
+                    if (plId.isNotBlank() && !YtPlaylist.isGenericTitle(title)) {
+                        val thumbs = extractThumbnails(gpl)
+                        val count = extractPlaylistTrackCountFromText(extractFlexibleText(gpl.opt("videoCountText")))
+                        playlists.add(
+                            YtPlaylist(
+                                id = plId,
+                                title = title,
+                                artwork = extractHighResArtwork(thumbs),
+                                trackCount = count,
+                                isSavedInLibrary = true
                             )
                         )
                     }
                 }
+            }
 
-                // Check musicShelfRenderer
-                val shelf = section.optJSONObject("musicShelfRenderer")
-                if (shelf != null) {
-                    val contents = shelf.optJSONArray("contents") ?: JSONArray()
+            fun parseSectionRecursive(section: JSONObject) {
+                section.optJSONObject("gridRenderer")?.optJSONArray("items")?.let { items ->
+                    for (j in 0 until items.length()) {
+                        items.optJSONObject(j)?.let { parseLibraryItemContainer(it) }
+                    }
+                }
+                section.optJSONObject("musicShelfRenderer")?.optJSONArray("contents")?.let { contents ->
                     for (j in 0 until contents.length()) {
-                        val item = contents.optJSONObject(j)?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
-                        parseResponsivePlaylist(item)?.let { playlists.add(it) }
+                        contents.optJSONObject(j)?.let { parseLibraryItemContainer(it) }
+                    }
+                }
+                section.optJSONObject("musicCarouselShelfRenderer")?.optJSONArray("contents")?.let { contents ->
+                    for (j in 0 until contents.length()) {
+                        contents.optJSONObject(j)?.let { parseLibraryItemContainer(it) }
+                    }
+                }
+                section.optJSONObject("itemSectionRenderer")?.optJSONArray("contents")?.let { contents ->
+                    for (j in 0 until contents.length()) {
+                        contents.optJSONObject(j)?.let { parseSectionRecursive(it) }
                     }
                 }
             }
+
+            // Support continuation payloads (gridContinuation / musicShelfContinuation / appendContinuationItemsAction)
+            root.optJSONObject("continuationContents")?.let { cont ->
+                cont.optJSONObject("gridContinuation")?.optJSONArray("items")?.let { items ->
+                    for (j in 0 until items.length()) {
+                        items.optJSONObject(j)?.let { parseLibraryItemContainer(it) }
+                    }
+                }
+                cont.optJSONObject("musicShelfContinuation")?.optJSONArray("contents")?.let { items ->
+                    for (j in 0 until items.length()) {
+                        items.optJSONObject(j)?.let { parseLibraryItemContainer(it) }
+                    }
+                }
+            }
+            root.optJSONArray("onResponseReceivedActions")?.let { actions ->
+                for (a in 0 until actions.length()) {
+                    val items = actions.optJSONObject(a)
+                        ?.optJSONObject("appendContinuationItemsAction")
+                        ?.optJSONArray("continuationItems") ?: continue
+                    for (j in 0 until items.length()) {
+                        items.optJSONObject(j)?.let { parseLibraryItemContainer(it) }
+                    }
+                }
+            }
+
+            val sectionListContents = optSectionListContents(root)
+            for (i in 0 until sectionListContents.length()) {
+                sectionListContents.optJSONObject(i)?.let { parseSectionRecursive(it) }
+            }
         } catch (_: Exception) {}
         return playlists
+    }
+
+    fun extractLibraryPlaylistsContinuationToken(root: JSONObject): String? {
+        root.optJSONObject("continuationContents")?.let { cont ->
+            val gridTok = cont.optJSONObject("gridContinuation")
+                ?.optJSONArray("continuations")?.optJSONObject(0)
+                ?.optJSONObject("nextContinuationData")?.optString("continuation")
+            if (!gridTok.isNullOrBlank()) return gridTok
+            val shelfTok = cont.optJSONObject("musicShelfContinuation")
+                ?.optJSONArray("continuations")?.optJSONObject(0)
+                ?.optJSONObject("nextContinuationData")?.optString("continuation")
+            if (!shelfTok.isNullOrBlank()) return shelfTok
+        }
+        val sectionListContents = optSectionListContents(root)
+        for (i in 0 until sectionListContents.length()) {
+            val sec = sectionListContents.optJSONObject(i) ?: continue
+            sec.optJSONObject("gridRenderer")?.optJSONArray("continuations")?.optJSONObject(0)
+                ?.optJSONObject("nextContinuationData")?.optString("continuation")
+                ?.takeIf { it.isNotBlank() }?.let { return it }
+            sec.optJSONObject("musicShelfRenderer")?.optJSONArray("continuations")?.optJSONObject(0)
+                ?.optJSONObject("nextContinuationData")?.optString("continuation")
+                ?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return null
     }
 
     /**
@@ -2300,7 +2868,36 @@ object YtMusicParser {
                     if (!isValidVideoId(videoId)) continue
 
                     val title = extractRunsText(panelVideo.optJSONObject("title"))
-                    val artist = extractRunsText(panelVideo.optJSONObject("longBylineText"))
+                    val bylineRuns = panelVideo.optJSONObject("longBylineText")?.optJSONArray("runs")
+                        ?: panelVideo.optJSONObject("shortBylineText")?.optJSONArray("runs")
+                    var artist = extractRunsText(panelVideo.optJSONObject("longBylineText"))
+                    var artistId = ""
+                    var albumName = ""
+                    var albumId = ""
+                    if (bylineRuns != null) {
+                        val artistList = mutableListOf<String>()
+                        for (r in 0 until bylineRuns.length()) {
+                            val run = bylineRuns.optJSONObject(r) ?: continue
+                            val text = run.optString("text", "").trim()
+                            if (text.isBlank() || text == "•" || text == "&" || text == ",") continue
+                            val bId = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId", "") ?: ""
+                            when {
+                                bId.startsWith("UC") || bId.startsWith("FEmusic_artist_") -> {
+                                    artistList.add(cleanArtistName(text))
+                                    if (artistId.isBlank()) artistId = bId
+                                }
+                                bId.startsWith("MPRE") || bId.startsWith("OLAK") -> {
+                                    albumName = text
+                                    albumId = bId
+                                }
+                            }
+                        }
+                        if (artistList.isNotEmpty()) artist = artistList.distinct().joinToString(", ")
+                    }
+                    val lengthText = extractRunsText(panelVideo.optJSONObject("lengthText"))
+                    val durSec = parseDurationSeconds(lengthText).takeIf { it > 0 }
+                        ?: panelVideo.optString("lengthSeconds").toIntOrNull()?.takeIf { it > 0 }
+                        ?: 0
                     val thumbnails = extractThumbnails(panelVideo) ?: panelVideo.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
                     val artwork = extractHighResArtwork(thumbnails, videoId)
                     val bannerArtwork = extractBannerArtwork(thumbnails, videoId).ifBlank { artwork }
@@ -2310,14 +2907,98 @@ object YtMusicParser {
                             id = "yt_$videoId",
                             title = title.ifBlank { "YouTube Track" },
                             artist = cleanArtistName(artist),
+                            artistId = artistId,
+                            album = albumName,
+                            albumId = albumId,
                             artwork = artwork,
                             bannerArtwork = bannerArtwork,
-                            durationSeconds = 180
+                            durationSeconds = durSec
                         )
                     )
                 }
             }
         } catch (_: Exception) {}
         return tracks
+    }
+
+    /**
+     * Parses a single video's rich metadata from /next watch endpoint.
+     */
+    fun parseNextTrackMetadata(root: JSONObject, rawVideoId: String): YtTrack? {
+        val targetClean = rawVideoId.removePrefix("yt_").trim()
+        val radioTracks = parseRadioTracks(root)
+        val exact = radioTracks.firstOrNull { it.id == "yt_$targetClean" } ?: radioTracks.firstOrNull()
+        if (exact != null) return exact
+        return try {
+            val videoDetails = root.optJSONObject("videoDetails")
+            val vid = videoDetails?.optString("videoId")?.takeIf { isValidVideoId(it) } ?: targetClean
+            if (!isValidVideoId(vid)) return null
+            val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() } ?: return null
+            val author = cleanArtistName(videoDetails.optString("author", "YouTube Music"))
+            val dur = videoDetails.optString("lengthSeconds").toIntOrNull() ?: 0
+            val thumbs = videoDetails.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+            val artwork = extractHighResArtwork(thumbs, vid)
+            YtTrack(
+                id = "yt_$vid",
+                title = title,
+                artist = author,
+                artistId = videoDetails.optString("channelId", ""),
+                artwork = artwork,
+                bannerArtwork = extractBannerArtwork(thumbs, vid).ifBlank { artwork },
+                durationSeconds = dur.coerceAtLeast(0)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Parses FEmusic_moods_and_genres browse grids into categorized Mood & Genre navigation tiles.
+     */
+    fun parseMoodsAndGenresResponse(root: JSONObject): List<YtMoodGenreSection> {
+        val sections = mutableListOf<YtMoodGenreSection>()
+        try {
+            val sectionList = optSectionListContents(root)
+            for (i in 0 until sectionList.length()) {
+                val section = sectionList.optJSONObject(i) ?: continue
+                val grid = section.optJSONObject("gridRenderer")
+                val carousel = section.optJSONObject("musicCarouselShelfRenderer")
+                val items = grid?.optJSONArray("items") ?: carousel?.optJSONArray("contents") ?: continue
+                val headerTitle = extractRunsText(
+                    grid?.optJSONObject("header")
+                        ?.optJSONObject("gridHeaderRenderer")
+                        ?.optJSONObject("title")
+                        ?: carousel?.optJSONObject("header")
+                            ?.optJSONObject("musicCarouselShelfBasicHeaderRenderer")
+                            ?.optJSONObject("title")
+                ).ifBlank { "Moods & Genres" }
+
+                val categories = mutableListOf<YtBrowseCategory>()
+                for (j in 0 until items.length()) {
+                    val btn = items.optJSONObject(j)
+                        ?.optJSONObject("musicNavigationButtonRenderer")
+                        ?: continue
+                    val title = extractRunsText(btn.optJSONObject("buttonText"))
+                    val endpoint = btn.optJSONObject("clickCommand")?.optJSONObject("browseEndpoint") ?: continue
+                    val browseId = endpoint.optString("browseId").takeIf { it.isNotBlank() } ?: continue
+                    val params = endpoint.optString("params").takeIf { it.isNotBlank() }
+                    val stripeColor = btn.optJSONObject("solid")?.optLong("leftStripeColor", 0xFF383838L) ?: 0xFF383838L
+                    if (title.isNotBlank()) {
+                        categories.add(
+                            YtBrowseCategory(
+                                title = title,
+                                browseId = browseId,
+                                params = params,
+                                accentColorLong = stripeColor
+                            )
+                        )
+                    }
+                }
+                if (categories.isNotEmpty()) {
+                    sections.add(YtMoodGenreSection(title = headerTitle, categories = categories))
+                }
+            }
+        } catch (_: Exception) {}
+        return sections
     }
 }

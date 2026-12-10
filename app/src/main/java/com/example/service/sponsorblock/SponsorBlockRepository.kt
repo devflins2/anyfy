@@ -28,6 +28,18 @@ class SponsorBlockRepository private constructor() {
         private const val TAG = "SponsorBlockRepo"
         private const val SPONSOR_BLOCK_API = "https://sponsor.ajay.app/api/skipSegments/"
         private const val USER_AGENT = "Anyfy/2.0 (Android; SimpMusic-Engine)"
+        private const val PREFS_NAME = "anyfy_sponsorblock_prefs"
+
+        val ALL_CATEGORIES: List<Pair<String, String>> = listOf(
+            "sponsor" to "Sponsor Segments",
+            "selfpromo" to "Unpaid / Self Promotion",
+            "interaction" to "Interaction Reminders",
+            "intro" to "Intro / Intermission",
+            "outro" to "Outro / Endcards",
+            "music_offtopic" to "Non-Music Sections",
+            "preview" to "Previews / Recaps",
+            "filler" to "Filler / Tangents"
+        )
 
         @Volatile
         private var instance: SponsorBlockRepository? = null
@@ -39,6 +51,36 @@ class SponsorBlockRepository private constructor() {
         }
     }
 
+    @Volatile
+    private var appContext: android.content.Context? = null
+
+    fun bindContext(context: android.content.Context) {
+        appContext = context.applicationContext
+    }
+
+    fun isCategoryEnabled(category: String): Boolean {
+        val ctx = appContext ?: return true
+        return try {
+            ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                .getBoolean("sb_cat_$category", true)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun setCategoryEnabled(category: String, enabled: Boolean) {
+        val ctx = appContext ?: return
+        try {
+            ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("sb_cat_$category", enabled)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    fun getEnabledCategories(): Set<String> =
+        ALL_CATEGORIES.map { it.first }.filter { isCategoryEnabled(it) }.toSet()
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
@@ -49,11 +91,16 @@ class SponsorBlockRepository private constructor() {
     suspend fun getSkipSegments(videoId: String): List<SponsorSegment> = withContext(Dispatchers.IO) {
         val cleanId = videoId.removePrefix("yt_").trim()
         if (cleanId.isEmpty()) return@withContext emptyList()
+        val enabledCats = getEnabledCategories()
+        if (enabledCats.isEmpty()) return@withContext emptyList()
 
-        cache[cleanId]?.let { return@withContext it }
+        cache[cleanId]?.let { cached ->
+            return@withContext cached.filter { enabledCats.contains(it.category) }
+        }
 
         try {
-            val url = "$SPONSOR_BLOCK_API?videoID=$cleanId&category=sponsor&category=selfpromo&category=interaction&category=intro&category=outro&category=preview&category=music_offtopic&category=filler"
+            val catQuery = ALL_CATEGORIES.joinToString("&") { "category=${it.first}" }
+            val url = "$SPONSOR_BLOCK_API?videoID=$cleanId&$catQuery"
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", USER_AGENT)
@@ -86,7 +133,7 @@ class SponsorBlockRepository private constructor() {
             }
 
             cache[cleanId] = segments
-            segments
+            segments.filter { enabledCats.contains(it.category) }
         } catch (e: Exception) {
             Log.d(TAG, "SponsorBlock fetch skipped or failed for $cleanId: ${e.message}")
             emptyList()

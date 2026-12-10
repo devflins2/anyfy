@@ -98,7 +98,10 @@ fun HomeScreen(
     onCycleVisualQuality: () -> Unit,
     onOpenSettingsClick: () -> Unit = {},
     onNavigateToLibrary: () -> Unit = {},
+    onOpenLikedSongs: () -> Unit = onNavigateToLibrary,
+    onOpenBrowse: () -> Unit = {},
     greetingText: String? = null,
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 150.dp,
     modifier: Modifier = Modifier
 ) {
     // Personalized greeting
@@ -145,8 +148,9 @@ fun HomeScreen(
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(bottom = 150.dp) // Clearance for floating mini-player & bottom nav
+            .statusBarsPadding()
+            .testTag("home_scroll_list"),
+        contentPadding = PaddingValues(bottom = bottomContentPadding) // Dynamic clearance for floating overlays
     ) {
         // 1. Top Bar: Anyfy Branding, Quality Pill, Profile Avatar, Settings Access
         item {
@@ -338,7 +342,7 @@ fun HomeScreen(
                         icon = Icons.Filled.Favorite,
                         iconTint = Color(0xFFF0F0F0),
                         iconBg = Brush.linearGradient(listOf(Color(0xFF454545), Color(0xFF282828))),
-                        onClick = onNavigateToLibrary,
+                        onClick = onOpenLikedSongs,
                         modifier = Modifier.weight(1f)
                     )
 
@@ -351,6 +355,30 @@ fun HomeScreen(
                         iconBg = Brush.linearGradient(listOf(Color(0xFF454545), Color(0xFF282828))),
                         onClick = onNavigateToLibrary,
                         modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF1C1C1C))
+                        .border(1.dp, Color(0xFF303030), RoundedCornerShape(14.dp))
+                        .clickable { onOpenBrowse() }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Explore Charts, Moods & Genres",
+                        style = FlinsTheme.typography.label,
+                        color = Color(0xFFE0E0E0)
+                    )
+                    Text(
+                        text = "Browse →",
+                        style = FlinsTheme.typography.metadata,
+                        color = Color(0xFF9E9E9E)
                     )
                 }
 
@@ -706,6 +734,11 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+
+        // Scroll anchor for verifying unobstructed bottom clearance above floating overlays
+        item {
+            Spacer(modifier = Modifier.height(4.dp).testTag("home_bottom_anchor"))
         }
     }
 }

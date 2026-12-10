@@ -295,6 +295,14 @@ class YouTubeMusicSearchCatalogueRegressionTest {
                             continuationToken = "token_songs_page2"
                         )
                     )
+                    SearchCategory.VIDEOS -> Result.success(
+                        YtSearchResult(
+                            tracks = listOf(
+                                YtTrack(id = "yt_v1", title = "Humsafar Official Video", artist = "T-Series")
+                            ),
+                            continuationToken = "token_videos_page2"
+                        )
+                    )
                     SearchCategory.ALBUMS -> Result.success(
                         YtSearchResult(
                             albums = listOf(

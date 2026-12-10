@@ -275,9 +275,17 @@ class PlaylistFunctionalityRegressionTest {
         v2Db.execSQL("INSERT INTO `recently_played` VALUES ('trk_kesariya', 3000)")
         v2Db.close()
 
-        // 2. Open with Room applying MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, and MIGRATION_5_6
+        // 2. Open with Room applying MIGRATION_2_3 through MIGRATION_7_8
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, "test_existing_data_migration.db")
-            .addMigrations(AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6)
+            .addMigrations(
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4,
+                AppDatabase.MIGRATION_4_5,
+                AppDatabase.MIGRATION_5_6,
+                AppDatabase.MIGRATION_6_7,
+                AppDatabase.MIGRATION_7_8,
+                AppDatabase.MIGRATION_8_9
+            )
             .build()
 
         val dao = migratedDb.musicDao()

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
@@ -116,15 +117,24 @@ fun ImportPlaylistScreen(
         }
     }
 
+    val matchedCount = matchResults.count { it.isMatched }
+    val isImportBusy = step == ImportStep.EXTRACTING ||
+        step == ImportStep.MATCHING ||
+        step == ImportStep.IMPORTING
+    val canImportFromHeader = when (step) {
+        ImportStep.INPUT, ImportStep.ERROR -> url.isNotBlank()
+        ImportStep.REVIEW -> matchedCount > 0
+        else -> false
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(FlinsDarkBg)
             .statusBarsPadding()
-            .padding(bottom = bottomBarHeight)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Screen Top Header
+            // Screen Top Header (Back, Subtitle + Title, Compact Import Icon Action)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -151,17 +161,56 @@ fun ImportPlaylistScreen(
                     )
                 }
                 Spacer(modifier = Modifier.width(14.dp))
-                Column {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp)
+                ) {
                     Text(
                         text = "PLAYLIST IMPORTER",
                         style = FlinsTheme.typography.overline,
-                        color = FlinsTheme.colors.textMuted
+                        color = FlinsTheme.colors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "Import Playlist",
                         style = FlinsTheme.typography.title,
-                        color = FlinsTheme.colors.textPrimary
+                        color = FlinsTheme.colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                }
+                GlassIconButton(
+                    enabled = canImportFromHeader && !isImportBusy,
+                    onClick = {
+                        when (step) {
+                            ImportStep.REVIEW -> viewModel.commitImport(userId)
+                            ImportStep.INPUT, ImportStep.ERROR -> viewModel.fetchPlaylist()
+                            else -> Unit
+                        }
+                    },
+                    size = 42.dp,
+                    backgroundColor = if (canImportFromHeader && !isImportBusy) Color(0xFF282828) else Color(0xFF1A1A1A),
+                    borderColor = if (canImportFromHeader && !isImportBusy) Color(0xFF484848) else Color(0xFF2A2A2A),
+                    testTag = "commit_import_button"
+                ) {
+                    if (isImportBusy) {
+                        CircularProgressIndicator(
+                            color = Color(0xFFF0F0F0),
+                            strokeWidth = 2.dp,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .testTag("import_header_loading")
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "Import Playlist",
+                            tint = if (canImportFromHeader) Color(0xFFF0F0F0) else Color(0xFF666666),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
 
@@ -174,37 +223,40 @@ fun ImportPlaylistScreen(
                         errorMessage = errorMessage,
                         onUrlChange = { viewModel.onUrlChanged(it) },
                         onSelectPlatform = { viewModel.onSelectPlatform(it) },
-                        onFetch = { viewModel.fetchPlaylist() }
+                        onFetch = { viewModel.fetchPlaylist() },
+                        bottomContentPadding = bottomBarHeight + 24.dp
                     )
                 }
                 ImportStep.EXTRACTING, ImportStep.MATCHING -> {
                     LoadingStepContent(
                         step = step,
                         progress = progress,
-                        onCancel = { viewModel.cancelImport() }
+                        onCancel = { viewModel.cancelImport() },
+                        bottomPadding = bottomBarHeight
                     )
                 }
                 ImportStep.REVIEW -> {
                     ReviewStepContent(
                         playlist = playlistData,
                         results = matchResults,
+                        errorMessage = errorMessage,
                         onSelectCandidate = { index -> candidatePickerIndex = index },
                         onRemoveMatch = { index -> viewModel.removeMatch(index) },
-                        onCommit = { viewModel.commitImport(userId) },
-                        onCancel = { viewModel.cancelImport() }
+                        bottomContentPadding = bottomBarHeight + 20.dp
                     )
                 }
                 ImportStep.IMPORTING -> {
                     LoadingStepContent(
                         step = step,
                         progress = progress,
-                        onCancel = { viewModel.cancelImport() }
+                        onCancel = { viewModel.cancelImport() },
+                        bottomPadding = bottomBarHeight
                     )
                 }
                 ImportStep.SUCCESS -> {
                     SuccessStepContent(
                         playlistName = playlistData?.playlistName ?: "Imported Playlist",
-                        songCount = matchResults.count { it.isMatched },
+                        songCount = matchedCount,
                         onViewPlaylist = {
                             val id = createdPlaylistId
                             if (!id.isNullOrBlank()) {
@@ -213,14 +265,16 @@ fun ImportPlaylistScreen(
                                 onBack()
                             }
                         },
-                        onImportAnother = { viewModel.reset() }
+                        onImportAnother = { viewModel.reset() },
+                        bottomPadding = bottomBarHeight
                     )
                 }
                 ImportStep.ERROR -> {
                     ErrorStepContent(
                         message = errorMessage ?: "An unexpected error occurred.",
                         onRetry = { viewModel.fetchPlaylist() },
-                        onChangeLink = { viewModel.reset() }
+                        onChangeLink = { viewModel.reset() },
+                        bottomPadding = bottomBarHeight
                     )
                 }
             }
@@ -251,15 +305,17 @@ private fun InputStepContent(
     errorMessage: String?,
     onUrlChange: (String) -> Unit,
     onSelectPlatform: (PlatformType) -> Unit,
-    onFetch: () -> Unit
+    onFetch: () -> Unit,
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 40.dp
 ) {
     val clipboardManager = LocalClipboardManager.current
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 20.dp),
-        contentPadding = PaddingValues(top = 10.dp, bottom = 40.dp),
+            .padding(horizontal = 20.dp)
+            .testTag("import_input_list"),
+        contentPadding = PaddingValues(top = 10.dp, bottom = bottomContentPadding),
         verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         item {
@@ -502,12 +558,14 @@ private fun PlatformSelectPill(
 private fun LoadingStepContent(
     step: ImportStep,
     progress: com.example.viewmodel.ImportProgressState,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    bottomPadding: androidx.compose.ui.unit.Dp = 0.dp
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 24.dp)
+            .padding(bottom = bottomPadding),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -585,10 +643,10 @@ private fun LoadingStepContent(
 private fun ReviewStepContent(
     playlist: com.example.service.importer.model.PlaylistImportData?,
     results: List<TrackMatchResult>,
+    errorMessage: String? = null,
     onSelectCandidate: (index: Int) -> Unit,
     onRemoveMatch: (index: Int) -> Unit,
-    onCommit: () -> Unit,
-    onCancel: () -> Unit
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 24.dp
 ) {
     var selectedFilter by remember { mutableStateOf("All") }
 
@@ -603,14 +661,38 @@ private fun ReviewStepContent(
 
     val matchedCount = results.count { it.isMatched }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("import_review_list"),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = bottomContentPadding),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        if (!errorMessage.isNullOrBlank()) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x28FF5252))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = null,
+                        tint = FlinsError,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = errorMessage,
+                        style = FlinsTheme.typography.caption,
+                        color = FlinsError
+                    )
+                }
+            }
+        }
             // Playlist Preview Hero Card
             item {
                 GlassCard(
@@ -735,45 +817,6 @@ private fun ReviewStepContent(
                     onRemove = { onRemoveMatch(originalIndex) }
                 )
             }
-        }
-
-        // Bottom Actions Bar (Completely elevated above persistent Bottom Navigation Bar)
-        GlassCard(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            backgroundColor = FlinsDarkBg.copy(alpha = 0.98f),
-            borderColor = Color.White.copy(alpha = 0.15f)
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    GlassButton(
-                        onClick = onCancel,
-                        modifier = Modifier.weight(0.35f).height(48.dp),
-                        variant = GlassButtonVariant.SECONDARY,
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Text("Cancel", style = FlinsTheme.typography.button, color = FlinsTheme.colors.textSecondary)
-                    }
-
-                    GlassButton(
-                        onClick = onCommit,
-                        modifier = Modifier.weight(0.65f).height(48.dp),
-                        variant = GlassButtonVariant.PRIMARY,
-                        shape = RoundedCornerShape(16.dp),
-                        testTag = "commit_import_button"
-                    ) {
-                        Text(
-                            text = "Import $matchedCount Songs",
-                            style = FlinsTheme.typography.button,
-                            color = Color.Black
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1026,12 +1069,14 @@ private fun SuccessStepContent(
     playlistName: String,
     songCount: Int,
     onViewPlaylist: () -> Unit,
-    onImportAnother: () -> Unit
+    onImportAnother: () -> Unit,
+    bottomPadding: androidx.compose.ui.unit.Dp = 0.dp
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
+            .padding(24.dp)
+            .padding(bottom = bottomPadding),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -1098,12 +1143,14 @@ private fun SuccessStepContent(
 private fun ErrorStepContent(
     message: String,
     onRetry: () -> Unit,
-    onChangeLink: () -> Unit
+    onChangeLink: () -> Unit,
+    bottomPadding: androidx.compose.ui.unit.Dp = 0.dp
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
+            .padding(24.dp)
+            .padding(bottom = bottomPadding),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {

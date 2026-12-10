@@ -1,5 +1,10 @@
 package com.example.service.integrations
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.util.Log
 import com.example.data.repository.ServerConfigRepository
 import com.example.model.Room
@@ -28,8 +33,35 @@ class DynamicSocketIoRealtimeService(
             Log.e("DynamicSocketService", "Unhandled realtime coroutine error: ${e.message}", e)
         }
     ),
-    private val persistentUserIdProvider: (() -> String)? = null
+    private val persistentUserIdProvider: (() -> String)? = null,
+    context: Context? = null
 ) : RealtimeRoomService {
+
+    companion object {
+        @Volatile
+        private var instance: DynamicSocketIoRealtimeService? = null
+
+        /**
+         * Returns an application-scoped singleton so active Together sessions survive
+         * Activity recreations, orientation/configuration changes, and tab switching.
+         */
+        fun getInstance(
+            context: Context,
+            configRepository: ServerConfigRepository,
+            persistentUserIdProvider: (() -> String)? = null
+        ): DynamicSocketIoRealtimeService {
+            return instance ?: synchronized(this) {
+                instance ?: DynamicSocketIoRealtimeService(
+                    configRepository = configRepository,
+                    persistentUserIdProvider = persistentUserIdProvider,
+                    context = context.applicationContext
+                ).also { instance = it }
+            }
+        }
+    }
+
+    private val appContext: Context? = context?.applicationContext
+    private var networkCallbackRegistered: Boolean = false
 
     private val _activeRoom = MutableStateFlow<Room?>(null)
     override val activeRoom: Flow<Room?> = _activeRoom.asStateFlow()
@@ -75,6 +107,37 @@ class DynamicSocketIoRealtimeService(
         // Kick off remote config refresh asynchronously
         scope.launch {
             configRepository.refreshRemoteConfig()
+        }
+
+        registerNetworkCallbackSafely()
+    }
+
+    private fun registerNetworkCallbackSafely() {
+        val ctx = appContext ?: return
+        if (networkCallbackRegistered) return
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    currentService?.onNetworkConnectivityChanged(true)
+                }
+
+                override fun onLost(network: Network) {
+                    currentService?.onNetworkConnectivityChanged(false)
+                }
+            })
+            networkCallbackRegistered = true
+        } catch (t: Throwable) {
+            Log.w("DynamicSocketService", "Unable to register NetworkCallback: ${t.message}")
+        }
+    }
+
+    fun onForegroundResumed() {
+        if (_activeRoom.value != null) {
+            currentService?.onNetworkConnectivityChanged(true)
         }
     }
 

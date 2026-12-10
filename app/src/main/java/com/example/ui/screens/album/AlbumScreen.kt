@@ -22,7 +22,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.MoreVert
@@ -68,6 +71,9 @@ fun AlbumScreen(
     onTrackOptionsClick: (Track) -> Unit,
     onBack: () -> Unit,
     onArtistClick: ((String) -> Unit)? = null,
+    isSaved: Boolean = false,
+    onSaveToggle: () -> Unit = {},
+    onAddAlbumToQueue: (List<Track>) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -231,6 +237,34 @@ fun AlbumScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                         }
+                    }
+
+                    // Save Album to YouTube Music Library
+                    GlassIconButton(
+                        onClick = onSaveToggle,
+                        size = 46.dp,
+                        testTag = "album_save_button"
+                    ) {
+                        Icon(
+                            imageVector = if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                            contentDescription = if (isSaved) "Remove album from library" else "Save album to library",
+                            tint = if (isSaved) Color(0xFFF0F0F0) else FlinsTheme.colors.textMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    // Add Album to Queue
+                    GlassIconButton(
+                        onClick = { onAddAlbumToQueue(albumTracks) },
+                        size = 46.dp,
+                        testTag = "album_queue_button"
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                            contentDescription = "Add album to queue",
+                            tint = Color(0xFFC0C0C0),
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
 
                     // Download UI toggle (Section 16: Download UI)

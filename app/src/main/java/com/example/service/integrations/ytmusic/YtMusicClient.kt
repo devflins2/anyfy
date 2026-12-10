@@ -29,9 +29,10 @@ import java.util.concurrent.TimeUnit
 
 class YtMusicClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .writeTimeout(8, TimeUnit.SECONDS)
+        .dns(com.example.service.integrations.NetworkResilientDns)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build(),
     private val authHeaderProvider: (() -> Map<String, String>)? = null
@@ -137,9 +138,17 @@ class YtMusicClient(
     /**
      * Executes public browse query against InnerTube /browse endpoint.
      */
-    suspend fun browse(browseId: String, params: String? = null): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun browse(
+        browseId: String,
+        params: String? = null,
+        forceRefresh: Boolean = false
+    ): JSONObject = withContext(Dispatchers.IO) {
         val cacheKey = "browse_${browseId}_${params ?: ""}"
-        getCached(cacheKey)?.let { return@withContext it }
+        if (!forceRefresh) {
+            getCached(cacheKey)?.let { return@withContext it }
+        } else {
+            responseCache.remove(cacheKey)
+        }
 
         val bodyJson = JSONObject().apply {
             put("context", buildClientContext())
@@ -181,7 +190,15 @@ class YtMusicClient(
     /**
      * Executes /next query to retrieve YouTube Music radio queue, related tracks, and lyrics.
      */
-    suspend fun next(videoId: String, playlistId: String? = null): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun next(videoId: String, playlistId: String? = null, continuation: String? = null): JSONObject = withContext(Dispatchers.IO) {
+        if (!continuation.isNullOrBlank()) {
+            val contBody = JSONObject().apply {
+                put("context", buildClientContext())
+                put("continuation", continuation)
+            }
+            return@withContext executePost("$BASE_URL/next?continuation=$continuation", contBody.toString())
+        }
+
         val cacheKey = "next_${videoId}_${playlistId ?: ""}"
         getCached(cacheKey)?.let { return@withContext it }
 
@@ -191,6 +208,7 @@ class YtMusicClient(
             if (!playlistId.isNullOrBlank()) {
                 put("playlistId", playlistId)
             }
+            put("isAudioOnly", true)
         }
 
         val responseJson = executePost("$BASE_URL/next", bodyJson.toString())
@@ -365,12 +383,15 @@ class YtMusicClient(
         if (!isAuthenticated()) return@withContext false
         val cleanVid = cleanVideoId(videoId)
         val cleanPl = cleanPlaylistId(playlistId)
+        val cleanSet = setVideoId?.trim().orEmpty()
+        if (cleanSet.isBlank() || cleanSet == cleanVid) {
+            android.util.Log.w("YtMusicClient", "removePlaylistItem aborted: valid setVideoId required for $cleanVid in $cleanPl")
+            return@withContext false
+        }
         val action = JSONObject().apply {
             put("action", "ACTION_REMOVE_VIDEO")
             put("removedVideoId", cleanVid)
-            if (!setVideoId.isNullOrBlank()) {
-                put("setVideoId", setVideoId)
-            }
+            put("setVideoId", cleanSet)
         }
         val bodyJson = JSONObject().apply {
             put("context", buildClientContext())
@@ -391,20 +412,30 @@ class YtMusicClient(
     suspend fun removePlaylistItems(
         playlistId: String,
         videoIds: List<String>
+    ): Boolean = removePlaylistItemsWithSetIds(playlistId, videoIds.map { it to null })
+
+    /**
+     * Removes multiple songs from a YouTube Music playlist in a single atomic batch using exact setVideoIds.
+     */
+    suspend fun removePlaylistItemsWithSetIds(
+        playlistId: String,
+        items: List<Pair<String, String?>>
     ): Boolean = withContext(Dispatchers.IO) {
-        if (!isAuthenticated() || videoIds.isEmpty()) return@withContext false
+        if (!isAuthenticated() || items.isEmpty()) return@withContext false
         val cleanPl = cleanPlaylistId(playlistId)
         val actions = JSONArray()
-        for (vid in videoIds) {
+        for ((vid, setVid) in items) {
             val cleanVid = cleanVideoId(vid)
-            if (cleanVid.isNotBlank()) {
+            val cleanSet = setVid?.trim().orEmpty()
+            if (cleanVid.isNotBlank() && cleanSet.isNotBlank() && cleanSet != cleanVid) {
                 actions.put(JSONObject().apply {
                     put("action", "ACTION_REMOVE_VIDEO")
                     put("removedVideoId", cleanVid)
+                    put("setVideoId", cleanSet)
                 })
             }
         }
-        if (actions.length() == 0) return@withContext true
+        if (actions.length() == 0) return@withContext false
         val bodyJson = JSONObject().apply {
             put("context", buildClientContext())
             put("playlistId", cleanPl)
@@ -470,6 +501,15 @@ class YtMusicClient(
         success
     }
 
+    private fun isMutationSuccess(response: JSONObject): Boolean {
+        if (response.has("error")) return false
+        val status = response.optString("status")
+        if (status == "STATUS_FAILED") return false
+        return response.optJSONObject("responseContext") != null ||
+            response.has("actions") ||
+            status == "STATUS_SUCCEEDED"
+    }
+
     /**
      * Likes a song on YouTube Music using authenticated InnerTube API.
      */
@@ -481,7 +521,9 @@ class YtMusicClient(
             put("target", JSONObject().put("videoId", cleanVid))
         }
         val response = executePost("$BASE_URL/like/like", bodyJson.toString())
-        response.optJSONObject("responseContext") != null || !response.has("error")
+        val ok = isMutationSuccess(response)
+        if (ok) invalidateLikedSongsCache()
+        ok
     }
 
     /**
@@ -495,7 +537,9 @@ class YtMusicClient(
             put("target", JSONObject().put("videoId", cleanVid))
         }
         val response = executePost("$BASE_URL/like/removelike", bodyJson.toString())
-        response.optJSONObject("responseContext") != null || !response.has("error")
+        val ok = isMutationSuccess(response)
+        if (ok) invalidateLikedSongsCache()
+        ok
     }
 
     /**
@@ -509,7 +553,12 @@ class YtMusicClient(
             put("target", JSONObject().put("playlistId", cleanPl))
         }
         val response = executePost("$BASE_URL/like/like", bodyJson.toString())
-        response.optJSONObject("responseContext") != null || !response.has("error")
+        val ok = isMutationSuccess(response)
+        if (ok) {
+            invalidateLibraryPlaylistsCache()
+            invalidateLibraryAlbumsAndArtistsCache()
+        }
+        ok
     }
 
     /**
@@ -523,7 +572,12 @@ class YtMusicClient(
             put("target", JSONObject().put("playlistId", cleanPl))
         }
         val response = executePost("$BASE_URL/like/removelike", bodyJson.toString())
-        response.optJSONObject("responseContext") != null || !response.has("error")
+        val ok = isMutationSuccess(response)
+        if (ok) {
+            invalidateLibraryPlaylistsCache()
+            invalidateLibraryAlbumsAndArtistsCache()
+        }
+        ok
     }
 
     /**
@@ -537,7 +591,9 @@ class YtMusicClient(
             put("channelIds", JSONArray().put(cleanChannel))
         }
         val response = executePost("$BASE_URL/subscription/subscribe", bodyJson.toString())
-        response.optJSONObject("responseContext") != null || !response.has("error")
+        val ok = isMutationSuccess(response)
+        if (ok) invalidateLibraryAlbumsAndArtistsCache()
+        ok
     }
 
     /**
@@ -551,7 +607,9 @@ class YtMusicClient(
             put("channelIds", JSONArray().put(cleanChannel))
         }
         val response = executePost("$BASE_URL/subscription/unsubscribe", bodyJson.toString())
-        response.optJSONObject("responseContext") != null || !response.has("error")
+        val ok = isMutationSuccess(response)
+        if (ok) invalidateLibraryAlbumsAndArtistsCache()
+        ok
     }
 
     /**
@@ -894,6 +952,30 @@ class YtMusicClient(
         while (iterator.hasNext()) {
             val key = iterator.next()
             if (key.contains("FEmusic_liked_playlists") || key.contains("FEmusic_library_corpus_playlists")) {
+                responseCache.remove(key)
+            }
+        }
+    }
+
+    fun invalidateLikedSongsCache() {
+        val iterator = responseCache.keys.iterator()
+        while (iterator.hasNext()) {
+            val key = iterator.next()
+            if (key.contains("VLLM") || key.contains("FLLM") || key.contains("_LM") || key.contains("FEmusic_liked_videos")) {
+                responseCache.remove(key)
+            }
+        }
+    }
+
+    fun invalidateLibraryAlbumsAndArtistsCache() {
+        val iterator = responseCache.keys.iterator()
+        while (iterator.hasNext()) {
+            val key = iterator.next()
+            if (key.contains("FEmusic_library_corpus_albums") ||
+                key.contains("FEmusic_library_albums") ||
+                key.contains("FEmusic_library_corpus_track_artists") ||
+                key.contains("FEmusic_library_artists")
+            ) {
                 responseCache.remove(key)
             }
         }

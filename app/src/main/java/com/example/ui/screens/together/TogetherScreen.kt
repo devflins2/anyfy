@@ -3,7 +3,6 @@ package com.example.ui.screens.together
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -174,6 +173,10 @@ fun TogetherScreen(
     availableTracks: List<Track> = emptyList(),
     publicRooms: List<PublicRoomSummary> = emptyList(),
     isRefreshingPublicRooms: Boolean = false,
+    joinErrorMessage: String? = null,
+    isValidatingRoomCode: Boolean = false,
+    onLookupRoomCode: (String) -> Unit = {},
+    onClearJoinError: () -> Unit = {},
     onRefreshPublicRooms: (String) -> Unit = {},
     onJoinDirect: (String) -> Unit = {},
     onTransferHost: (String) -> Unit = {},
@@ -199,6 +202,8 @@ fun TogetherScreen(
     onSendReaction: (String) -> Unit = {},
     onSelectTrack: (Track, String?) -> Unit = { _, _ -> },
     onImportPlaylistClick: () -> Unit = {},
+    onSearchTracks: suspend (String) -> List<Track> = { emptyList() },
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 150.dp,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -252,10 +257,15 @@ fun TogetherScreen(
             OutOfRoomContent(
                 publicRooms = publicRooms,
                 isRefreshing = isRefreshingPublicRooms,
+                joinErrorMessage = joinErrorMessage,
+                isValidatingRoomCode = isValidatingRoomCode,
+                onLookupRoomCode = onLookupRoomCode,
+                onClearJoinError = onClearJoinError,
                 onRefresh = { onRefreshPublicRooms("") },
                 onJoinDirect = onJoinDirect,
                 onCreateRoomClick = onCreateRoomClick,
-                onJoinRoomClick = onJoinRoomClick
+                onJoinRoomClick = onJoinRoomClick,
+                bottomContentPadding = bottomContentPadding
             )
         } else {
             // IN ROOM: Dedicated Social Party Room Experience
@@ -297,7 +307,8 @@ fun TogetherScreen(
                 onReviewSongRequest = onReviewSongRequest,
                 onSetPlaybackModes = onSetPlaybackModes,
                 onExpandFullPlayer = onStartListening,
-                onImportPlaylistClick = onImportPlaylistClick
+                onImportPlaylistClick = onImportPlaylistClick,
+                bottomContentPadding = bottomContentPadding
             )
         }
 
@@ -360,6 +371,7 @@ fun TogetherScreen(
             AddSongToRoomQueueSheet(
                 availableTracks = availableTracks,
                 sheetTitle = "Add Song to Party Queue",
+                onSearchTracks = onSearchTracks,
                 onTrackSelected = { track ->
                     onAddToRoomQueue(track)
                     showSongPicker = false
@@ -374,6 +386,7 @@ fun TogetherScreen(
             AddSongToRoomQueueSheet(
                 availableTracks = availableTracks,
                 sheetTitle = "Request a Song",
+                onSearchTracks = onSearchTracks,
                 onTrackSelected = { track ->
                     onSubmitSongRequest(track)
                     showRequestSongPicker = false
@@ -383,11 +396,10 @@ fun TogetherScreen(
             )
         }
 
-        // Invite Sheet
+        // Room Code Share Sheet
         if (showInviteSheet && activeRoom != null) {
-            InviteRoomSheet(
+            RoomCodeShareSheet(
                 roomCode = activeRoom.code,
-                roomName = activeRoom.name,
                 onDismiss = { showInviteSheet = false }
             )
         }
@@ -430,13 +442,14 @@ private fun InRoomContent(
     onReviewSongRequest: (String, Boolean) -> Unit,
     onSetPlaybackModes: (String, Boolean) -> Unit,
     onExpandFullPlayer: () -> Unit,
-    onImportPlaylistClick: () -> Unit = {}
+    onImportPlaylistClick: () -> Unit = {},
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 150.dp
 ) {
     val context = LocalContext.current
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 150.dp)
+        contentPadding = PaddingValues(bottom = bottomContentPadding)
     ) {
         // 1. Header: Room Info & Exit
         item {
@@ -465,11 +478,26 @@ private fun InRoomContent(
                                 )
                             }
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "CODE: ${room.code}",
-                                style = FlinsTheme.typography.overline,
-                                color = FlinsTheme.colors.textMuted
-                            )
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            var headerCodeCopied by remember(room.code) { mutableStateOf(false) }
+                            Box(
+                                modifier = Modifier
+                                    .testTag("room_code_badge")
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFF202020))
+                                    .border(1.dp, Color(0xFF3A3A3A), RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Anyfy Room Code", room.code))
+                                        headerCodeCopied = true
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (headerCodeCopied) "COPIED: ${room.code}" else "CODE: ${room.code}",
+                                    style = FlinsTheme.typography.overline,
+                                    color = if (headerCodeCopied) FlinsEmerald else Color(0xFFE0E0E0)
+                                )
+                            }
                             if (room.isLocked) {
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Icon(
@@ -488,6 +516,22 @@ private fun InRoomContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (!isHost) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            val syncStatusText = when {
+                                room.isHostRecovering -> "Host Reconnecting"
+                                isPlaying -> "Synced Playing"
+                                currentTrack != null -> "Synced Paused"
+                                else -> "Connected • Waiting for track"
+                            }
+                            Text(
+                                text = "Host: ${room.hostName.ifBlank { "Host" }} • $syncStatusText",
+                                style = FlinsTheme.typography.caption,
+                                color = if (room.isHostRecovering) Color(0xFFFFB74D) else FlinsTheme.colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         if (room.description.isNotBlank()) {
                             Text(
                                 text = room.description,
@@ -500,15 +544,15 @@ private fun InRoomContent(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Invite button
+                        // Room Code sheet button
                         GlassIconButton(
                             onClick = onInviteClick,
                             size = 38.dp,
                             testTag = "invite_party_button"
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Share,
-                                contentDescription = "Invite",
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = "Room Code",
                                 tint = Color(0xFFC0C0C0),
                                 modifier = Modifier.size(18.dp)
                             )
@@ -2137,18 +2181,42 @@ private fun MemberDetailRowItem(
 private fun AddSongToRoomQueueSheet(
     availableTracks: List<Track>,
     sheetTitle: String = "Add Song to Party Queue",
+    onSearchTracks: suspend (String) -> List<Track> = { emptyList() },
     onTrackSelected: (Track) -> Unit,
     onImportPlaylistClick: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
+    var remoteResults by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var isSearchingRemote by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    val filteredTracks = remember(searchQuery, availableTracks) {
-        if (searchQuery.isBlank()) availableTracks
-        else availableTracks.filter {
-            it.title.contains(searchQuery, ignoreCase = true) ||
-            it.artist.contains(searchQuery, ignoreCase = true)
+    LaunchedEffect(searchQuery) {
+        val q = searchQuery.trim()
+        if (q.length < 2) {
+            remoteResults = emptyList()
+            isSearchingRemote = false
+            return@LaunchedEffect
+        }
+        isSearchingRemote = true
+        kotlinx.coroutines.delay(280)
+        remoteResults = try {
+            onSearchTracks(q)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        isSearchingRemote = false
+    }
+
+    val filteredTracks = remember(searchQuery, availableTracks, remoteResults) {
+        if (searchQuery.isBlank()) {
+            availableTracks
+        } else {
+            val localMatches = availableTracks.filter {
+                it.title.contains(searchQuery, ignoreCase = true) ||
+                it.artist.contains(searchQuery, ignoreCase = true)
+            }
+            (remoteResults + localMatches).distinctBy { it.id }
         }
     }
 
@@ -2291,17 +2359,13 @@ private fun AddSongToRoomQueueSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun InviteRoomSheet(
+private fun RoomCodeShareSheet(
     roomCode: String,
-    roomName: String,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var copiedCode by remember { mutableStateOf(false) }
-    var copiedLink by remember { mutableStateOf(false) }
-
-    val deepLink = "anyfy://together?code=$roomCode"
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2317,13 +2381,20 @@ private fun InviteRoomSheet(
                 .padding(bottom = 36.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("Invite Friends to Party", style = FlinsTheme.typography.title, color = FlinsTheme.colors.textPrimary)
-            Spacer(modifier = Modifier.height(4.dp))
-            Text("Friends can join via room code or instant deep link", style = FlinsTheme.typography.bodyMedium, color = FlinsTheme.colors.textSecondary)
+            Text(
+                text = "Share Room Code",
+                style = FlinsTheme.typography.title,
+                color = FlinsTheme.colors.textPrimary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Share this code manually. Friends can enter it in Anyfy's Together tab to join.",
+                style = FlinsTheme.typography.bodyMedium,
+                color = FlinsTheme.colors.textSecondary
+            )
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(22.dp))
 
-            // Room Code Display Box
             GlassCard(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
@@ -2333,71 +2404,54 @@ private fun InviteRoomSheet(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(18.dp),
+                        .padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("PARTY CODE", style = FlinsTheme.typography.overline, color = FlinsTheme.colors.textMuted)
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "ACTIVE ROOM CODE",
+                        style = FlinsTheme.typography.overline,
+                        color = FlinsTheme.colors.textMuted
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = roomCode,
-                        style = FlinsTheme.typography.hero.copy(fontSize = 32.sp, letterSpacing = 3.sp),
-                        color = FlinsCyan
+                        style = FlinsTheme.typography.hero.copy(fontSize = 34.sp, letterSpacing = 3.sp),
+                        color = FlinsCyan,
+                        modifier = Modifier.testTag("share_room_code_value")
                     )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        // Copy Code
-                        GlassButton(
-                            onClick = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("Anyfy Code", roomCode))
-                                copiedCode = true
-                            },
-                            variant = GlassButtonVariant.SECONDARY
-                        ) {
-                            Icon(if (copiedCode) Icons.Default.Check else Icons.Default.ContentCopy, contentDescription = null, tint = FlinsCyan, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (copiedCode) "Copied!" else "Copy Code", style = FlinsTheme.typography.caption.copy(fontWeight = FontWeight.Bold), color = Color.White)
-                        }
-
-                        // Copy Link
-                        GlassButton(
-                            onClick = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("Anyfy Invite Link", deepLink))
-                                copiedLink = true
-                            },
-                            variant = GlassButtonVariant.SECONDARY
-                        ) {
-                            Icon(if (copiedLink) Icons.Default.Check else Icons.Default.ContentCopy, contentDescription = null, tint = FlinsCyan, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (copiedLink) "Copied!" else "Copy Link", style = FlinsTheme.typography.caption.copy(fontWeight = FontWeight.Bold), color = Color.White)
-                        }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    GlassButton(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Anyfy Room Code", roomCode))
+                            copiedCode = true
+                        },
+                        variant = GlassButtonVariant.PRIMARY,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "copy_room_code_button"
+                    ) {
+                        Icon(
+                            imageVector = if (copiedCode) Icons.Default.Check else Icons.Default.ContentCopy,
+                            contentDescription = null,
+                            tint = FlinsDarkBg,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (copiedCode) "Room Code Copied!" else "Copy Code",
+                            style = FlinsTheme.typography.button,
+                            color = FlinsDarkBg
+                        )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
-
-            // Android Share Sheet Action
-            GlassButton(
-                onClick = {
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_SUBJECT, "Join my Anyfy Party: $roomName")
-                        putExtra(
-                            Intent.EXTRA_TEXT,
-                            "Join my listening party on Anyfy!\nRoom Code: $roomCode\nOr tap link: $deepLink"
-                        )
-                    }
-                    context.startActivity(Intent.createChooser(shareIntent, "Share Anyfy Party Invite"))
-                },
-                variant = GlassButtonVariant.PRIMARY,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Default.Share, contentDescription = null, tint = FlinsDarkBg, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Share Invite Link", style = FlinsTheme.typography.button, color = FlinsDarkBg)
-            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = "How to join: Open Together -> Enter Room Code -> Join Room",
+                style = FlinsTheme.typography.caption,
+                color = FlinsTheme.colors.textMuted
+            )
         }
     }
 }
@@ -2410,11 +2464,18 @@ private fun InviteRoomSheet(
 private fun OutOfRoomContent(
     publicRooms: List<PublicRoomSummary> = emptyList(),
     isRefreshing: Boolean = false,
+    joinErrorMessage: String? = null,
+    isValidatingRoomCode: Boolean = false,
+    onLookupRoomCode: (String) -> Unit = {},
+    onClearJoinError: () -> Unit = {},
     onRefresh: () -> Unit = {},
     onJoinDirect: (String) -> Unit = {},
     onCreateRoomClick: () -> Unit,
-    onJoinRoomClick: () -> Unit
+    onJoinRoomClick: () -> Unit,
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 140.dp
 ) {
+    val context = LocalContext.current
+    var inlineCodeInput by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     val filteredRooms = remember(searchQuery, publicRooms) {
         if (searchQuery.isBlank()) publicRooms
@@ -2427,7 +2488,7 @@ private fun OutOfRoomContent(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 140.dp)
+        contentPadding = PaddingValues(bottom = bottomContentPadding)
     ) {
         item {
             Column(
@@ -2506,49 +2567,162 @@ private fun OutOfRoomContent(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Action Card 2: JOIN ROOM
+            // Action Card 2: JOIN ROOM BY CODE (Inline Room Code Entry + Quick Sheet trigger)
             Box(modifier = Modifier.padding(horizontal = 20.dp)) {
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(24.dp),
                     backgroundColor = Color(0xFF202020),
                     borderColor = Color(0xFF383838),
-                    onClick = onJoinRoomClick,
                     testTag = "join_room_card"
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(20.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(20.dp)
                     ) {
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .size(52.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF282828))
-                                .border(1.dp, Color(0xFF383838), CircleShape),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(onClick = onJoinRoomClick),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.MeetingRoom,
-                                contentDescription = null,
-                                tint = Color(0xFFF0F0F0),
-                                modifier = Modifier.size(26.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(52.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF282828))
+                                    .border(1.dp, Color(0xFF383838), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MeetingRoom,
+                                    contentDescription = null,
+                                    tint = Color(0xFFF0F0F0),
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(16.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Join with Code",
+                                    style = FlinsTheme.typography.title,
+                                    color = FlinsTheme.colors.textPrimary
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Enter a room code (e.g. FM-2269) shared by your host.",
+                                    style = FlinsTheme.typography.bodyMedium,
+                                    color = FlinsTheme.colors.textSecondary
+                                )
+                            }
                         }
-                        Spacer(modifier = Modifier.width(16.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color(0xFF161616))
+                                    .border(
+                                        1.dp,
+                                        if (joinErrorMessage != null) Color(0xFFE57373) else Color(0xFF343434),
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                        if (inlineCodeInput.isEmpty()) {
+                                            Text(
+                                                text = "Enter Room Code",
+                                                style = FlinsTheme.typography.bodyMedium,
+                                                color = Color(0xFF707070)
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = inlineCodeInput,
+                                            onValueChange = {
+                                                inlineCodeInput = it.uppercase()
+                                                if (joinErrorMessage != null) onClearJoinError()
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("inline_room_code_input"),
+                                            textStyle = FlinsTheme.typography.titleMedium.copy(
+                                                color = Color(0xFFF0F0F0),
+                                                letterSpacing = 1.5.sp
+                                            ),
+                                            cursorBrush = SolidColor(Color(0xFFBDBDBD)),
+                                            singleLine = true
+                                        )
+                                    }
+                                    GlassIconButton(
+                                        onClick = {
+                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            val clip = clipboard.primaryClip
+                                            if (clip != null && clip.itemCount > 0) {
+                                                inlineCodeInput = clip.getItemAt(0).text.toString().trim().uppercase()
+                                                if (joinErrorMessage != null) onClearJoinError()
+                                            }
+                                        },
+                                        size = 32.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ContentPaste,
+                                            contentDescription = "Paste code",
+                                            tint = Color(0xFFC0C0C0),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            GlassButton(
+                                onClick = {
+                                    if (!isValidatingRoomCode) {
+                                        onLookupRoomCode(inlineCodeInput)
+                                    }
+                                },
+                                variant = GlassButtonVariant.PRIMARY,
+                                modifier = Modifier.height(48.dp),
+                                testTag = "inline_join_room_button"
+                            ) {
+                                if (isValidatingRoomCode) {
+                                    androidx.compose.material3.CircularProgressIndicator(
+                                        color = FlinsDarkBg,
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Join Room",
+                                        style = FlinsTheme.typography.button,
+                                        color = Color(0xFF101010)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!joinErrorMessage.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "Join with Code",
-                                style = FlinsTheme.typography.title,
-                                color = FlinsTheme.colors.textPrimary
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Enter a 6-digit room code to tune into a live party stream.",
-                                style = FlinsTheme.typography.bodyMedium,
-                                color = FlinsTheme.colors.textSecondary
+                                text = joinErrorMessage,
+                                style = FlinsTheme.typography.caption,
+                                color = Color(0xFFE57373),
+                                modifier = Modifier.testTag("inline_join_error")
                             )
                         }
                     }
@@ -2957,6 +3131,7 @@ fun CreateRoomBottomSheet(
 @Composable
 fun JoinRoomBottomSheet(
     errorMessage: String?,
+    isValidating: Boolean = false,
     onJoinRoom: (code: String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -3056,16 +3231,25 @@ fun JoinRoomBottomSheet(
 
             GlassButton(
                 onClick = {
-                    if (codeInput.isNotBlank()) {
-                        val normalized = com.example.service.integrations.SocketIoRealtimeService.normalizeRoomCode(codeInput)
-                        onJoinRoom(normalized)
+                    if (!isValidating) {
+                        onJoinRoom(codeInput)
                     }
                 },
                 variant = GlassButtonVariant.PRIMARY,
                 modifier = Modifier.fillMaxWidth(),
                 testTag = "confirm_join_room_button"
             ) {
-                Text("Join Room", style = FlinsTheme.typography.button, color = Color(0xFF101010))
+                if (isValidating) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        color = Color(0xFF101010),
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Validating Code...", style = FlinsTheme.typography.button, color = Color(0xFF101010))
+                } else {
+                    Text("Join Room", style = FlinsTheme.typography.button, color = Color(0xFF101010))
+                }
             }
         }
     }
@@ -3082,89 +3266,100 @@ fun TogetherMiniSessionBar(
     onLeaveRoom: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    GlassCard(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(16.dp),
-        backgroundColor = Color(0xFF181818),
-        borderColor = Color(0xFF383838),
-        onClick = onReturnToRoom
+            .padding(horizontal = 12.dp, vertical = 3.dp)
     ) {
-        Row(
+        GlassCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .testTag("together_mini_session_bar"),
+            shape = RoundedCornerShape(16.dp),
+            backgroundColor = Color(0xFF181818),
+            borderColor = Color(0xFF383838),
+            onClick = onReturnToRoom
         ) {
             Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Pulsing dot / indicator
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFF0F0F0))
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Pulsing dot / indicator
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFF0F0F0))
+                    )
 
-                Spacer(modifier = Modifier.width(10.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
 
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "TOGETHER",
+                                style = FlinsTheme.typography.caption.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                color = Color(0xFFBDBDBD)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "• ${room.participants.size} listening",
+                                style = FlinsTheme.typography.caption.copy(fontSize = 10.sp),
+                                color = Color(0xFFA0A0A0),
+                                maxLines = 1
+                            )
+                        }
                         Text(
-                            text = "TOGETHER",
-                            style = FlinsTheme.typography.caption.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                            color = Color(0xFFBDBDBD)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "• ${room.participants.size} listening",
-                            style = FlinsTheme.typography.caption.copy(fontSize = 10.sp),
-                            color = Color(0xFFA0A0A0)
+                            text = room.name,
+                            style = FlinsTheme.typography.body.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                            color = Color(0xFFF0F0F0),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Text(
-                        text = room.name,
-                        style = FlinsTheme.typography.body.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color(0xFFF0F0F0),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                // Return to party pill
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF282828))
-                        .clickable(onClick = onReturnToRoom)
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "Open Party",
-                        style = FlinsTheme.typography.caption.copy(fontWeight = FontWeight.Bold),
-                        color = Color(0xFFF0F0F0)
-                    )
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // Return to party pill
+                    Box(
+                        modifier = Modifier
+                            .testTag("together_mini_open_party")
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF282828))
+                            .clickable(onClick = onReturnToRoom)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Open Party",
+                            style = FlinsTheme.typography.caption.copy(fontWeight = FontWeight.Bold),
+                            color = Color(0xFFF0F0F0),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
 
-                // Leave session
-                GlassIconButton(
-                    onClick = onLeaveRoom,
-                    size = 32.dp
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ExitToApp,
-                        contentDescription = "Leave party",
-                        tint = Color(0xFFE57373),
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    // Leave session
+                    GlassIconButton(
+                        onClick = onLeaveRoom,
+                        size = 32.dp,
+                        testTag = "together_mini_leave_button"
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                            contentDescription = "Leave party",
+                            tint = Color(0xFFE57373),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }

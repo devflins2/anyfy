@@ -31,22 +31,28 @@ data class PlaylistEntity(
     val name: String,
     val description: String = "",
     val artwork: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val ownerName: String = "",
+    val sourceType: String = "USER_OWNED",
+    val isEditable: Boolean = true,
+    val isSavedInLibrary: Boolean = true
 )
 
 @Entity(
     tableName = "playlist_tracks",
-    primaryKeys = ["playlistId", "trackId"],
     indices = [
         androidx.room.Index(value = ["userId"]),
-        androidx.room.Index(value = ["playlistId"])
+        androidx.room.Index(value = ["playlistId"]),
+        androidx.room.Index(value = ["playlistId", "trackId"])
     ]
 )
 data class PlaylistTrackEntity(
     val playlistId: String,
     val trackId: String,
     val userId: String,
-    val position: Int = 0
+    val position: Int = 0,
+    val setVideoId: String = "",
+    @PrimaryKey(autoGenerate = true) val rowId: Long = 0
 )
 
 @Entity(
@@ -77,4 +83,42 @@ data class TrackMetadataEntity(
     val mood: String = "Chill",
     val paletteColorHex: String = "#00F0FF",
     val cachedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "playback_events",
+    indices = [
+        androidx.room.Index(value = ["userId", "startedAtMs"]),
+        androidx.room.Index(value = ["videoId"])
+    ]
+)
+data class PlaybackEventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val videoId: String,
+    val title: String,
+    val artist: String,
+    val artistId: String = "",
+    val album: String = "",
+    val albumId: String = "",
+    val artwork: String = "",
+    val releaseYear: String = "",
+    val startedAtMs: Long,
+    val listenedMs: Long,
+    val completed: Boolean = false,
+    val userId: String
+)
+
+@Entity(
+    tableName = "search_history",
+    indices = [
+        androidx.room.Index(value = ["userId", "searchedAtMs"]),
+        androidx.room.Index(value = ["userId", "query"])
+    ]
+)
+data class SearchHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val userId: String,
+    val query: String,
+    val category: String = "All",
+    val searchedAtMs: Long = System.currentTimeMillis()
 )

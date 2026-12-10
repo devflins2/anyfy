@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -129,50 +131,80 @@ fun ArtistCard(
     Column(
         modifier = modifier
             .testTag("artist_card_${artist.id}")
-            .width(112.dp)
-            .clickable(onClick = onClick),
+            .width(116.dp)
+            .clickable(onClick = onClick)
+            .padding(vertical = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Circular artwork with radiant gradient rim
+        // Consistent circular portrait with clean monochrome rim & placeholder
         Box(
             modifier = Modifier
                 .size(96.dp)
                 .clip(CircleShape)
                 .background(Color(0xFF202020))
                 .border(
-                    width = 2.dp,
+                    width = 1.5.dp,
                     brush = Brush.sweepGradient(
                         colors = listOf(Color(0xFF383838), Color(0xFFBDBDBD), Color(0xFF383838))
                     ),
                     shape = CircleShape
                 )
                 .padding(3.dp)
-                .clip(CircleShape)
+                .clip(CircleShape),
+            contentAlignment = Alignment.Center
         ) {
-            AsyncImage(
-                model = artist.displayArtwork.ifBlank { artist.artwork.ifBlank { artist.bannerArtwork } },
-                contentDescription = "${artist.name} artist portrait",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
-            )
+            val artUrl = artist.displayArtwork.ifBlank { artist.artwork.ifBlank { artist.bannerArtwork } }
+            if (artUrl.isNotBlank()) {
+                SubcomposeAsyncImage(
+                    model = artUrl,
+                    contentDescription = "${artist.name} artist portrait",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                    error = {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(Color(0xFF222222)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = null,
+                                tint = Color(0xFF888888),
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                    }
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.Person,
+                    contentDescription = null,
+                    tint = Color(0xFF888888),
+                    modifier = Modifier.size(34.dp)
+                )
+            }
         }
         Spacer(modifier = Modifier.height(8.dp))
         Text(
             text = artist.name,
             style = FlinsTheme.typography.label,
             color = FlinsTheme.colors.textPrimary,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
         )
-        Text(
-            text = "${artist.monthlyListeners} monthly",
-            style = FlinsTheme.typography.metadata,
-            color = FlinsTheme.colors.textMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center
-        )
+        if (artist.monthlyListeners.isNotBlank()) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = artist.monthlyListeners,
+                style = FlinsTheme.typography.metadata,
+                color = FlinsTheme.colors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 }
 
@@ -183,47 +215,90 @@ fun PlaylistCard(
     modifier: Modifier = Modifier
 ) {
     val cardShape = RoundedCornerShape(FlinsTheme.radii.lg)
+    val resolvedCount = maxOf(playlist.trackCount, playlist.trackIds.size)
+    val countBadgeText = when {
+        resolvedCount == 1 -> "1 track"
+        resolvedCount > 1 -> "$resolvedCount tracks"
+        else -> "Playlist"
+    }
+    val subLine = playlist.subtitle.takeIf { it.isNotBlank() }
+        ?: playlist.ownerName.takeIf { it.isNotBlank() }
+        ?: playlist.description
+            .removePrefix("Public YouTube Music playlist by ")
+            .removePrefix("YouTube Music playlist by ")
+            .takeIf {
+                it.isNotBlank() &&
+                    !it.startsWith("Public YouTube Music") &&
+                    !it.startsWith("YouTube Music playlist by")
+            }
+        ?: "YouTube Music"
+
     Column(
         modifier = modifier
             .testTag("playlist_card_${playlist.id}")
-            .width(152.dp)
+            .width(156.dp)
             .clickable(onClick = onClick)
     ) {
         Box(
             modifier = Modifier
-                .size(152.dp)
+                .size(156.dp)
                 .clip(cardShape)
                 .background(Color(0xFF202020))
                 .border(
                     width = 1.dp,
                     brush = Brush.linearGradient(
-                        colors = listOf(Color.White.copy(alpha = 0.2f), Color.White.copy(alpha = 0.05f))
+                        colors = listOf(Color.White.copy(alpha = 0.22f), Color.White.copy(alpha = 0.06f))
                     ),
                     shape = cardShape
-                )
+                ),
+            contentAlignment = Alignment.Center
         ) {
-            AsyncImage(
-                model = playlist.artwork,
-                contentDescription = "${playlist.name} playlist artwork",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
-            )
-            // Translucent glass bottom overlay
+            if (playlist.artwork.isNotBlank()) {
+                SubcomposeAsyncImage(
+                    model = playlist.artwork,
+                    contentDescription = "${playlist.name} playlist artwork",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                    error = {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(Color(0xFF242424)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                                contentDescription = null,
+                                tint = Color(0xFF777777),
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                    }
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                    contentDescription = null,
+                    tint = Color(0xFF777777),
+                    modifier = Modifier.size(38.dp)
+                )
+            }
+            // Subtle bottom pill for count/type without recoloring chart artwork
             Box(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color(0xD9101010))
+                            colors = listOf(Color.Transparent, Color(0xCC0E0E0E))
                         )
                     )
-                    .padding(8.dp)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 Text(
-                    text = "${playlist.trackIds.size} tracks",
+                    text = countBadgeText,
                     style = FlinsTheme.typography.metadata,
-                    color = Color(0xFFBDBDBD)
+                    color = Color(0xFFE0E0E0),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -232,17 +307,16 @@ fun PlaylistCard(
             text = playlist.name,
             style = FlinsTheme.typography.titleMedium,
             color = FlinsTheme.colors.textPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = subLine,
+            style = FlinsTheme.typography.metadata,
+            color = FlinsTheme.colors.textMuted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        if (playlist.description.isNotBlank()) {
-            Text(
-                text = playlist.description,
-                style = FlinsTheme.typography.caption,
-                color = FlinsTheme.colors.textMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
     }
 }

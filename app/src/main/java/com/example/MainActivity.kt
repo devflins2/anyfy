@@ -6,8 +6,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -23,13 +25,16 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.AppDatabase
@@ -110,20 +115,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var lastHandledDeepLinkUri: String? = null
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        lastHandledDeepLinkUri = null
         handleDeepLink(intent)
     }
 
     private fun handleDeepLink(intent: Intent?) {
         val uri = intent?.data ?: return
-        if ((uri.scheme == "anyfy" || uri.scheme == "flinsmusic") && uri.host == "together") {
-            val code = uri.getQueryParameter("code")
-            if (!code.isNullOrBlank()) {
-                mainViewModel?.joinRoom(code)
-                mainViewModel?.selectTab(MainTab.TOGETHER)
-            }
-        }
+        val raw = uri.toString()
+        if (raw == lastHandledDeepLinkUri) return
+        val vm = mainViewModel ?: return
+        lastHandledDeepLinkUri = raw
+        intent.data = null
+        vm.handleDeepLinkUri(raw)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -136,7 +144,8 @@ class MainActivity : ComponentActivity() {
         val updateManager = com.example.service.update.AppUpdateManager.getInstance(applicationContext)
         val playbackService = PlaybackService.getInstance(applicationContext)
         val serverConfigRepo = com.example.data.repository.ServerConfigRepository.getInstance(applicationContext)
-        val realtimeService = com.example.service.integrations.DynamicSocketIoRealtimeService(
+        val realtimeService = com.example.service.integrations.DynamicSocketIoRealtimeService.getInstance(
+            context = applicationContext,
             configRepository = serverConfigRepo,
             persistentUserIdProvider = {
                 val app = applicationContext
@@ -173,18 +182,25 @@ class MainActivity : ComponentActivity() {
                         repository = repository,
                         playbackService = playbackService,
                         realtimeService = realtimeService,
+                        searchHistoryRepository = com.example.data.repository.PersistentSearchHistoryRepository(
+                            context = applicationContext,
+                            dao = repository.dao
+                        ),
                         userPreferencesRepository = userPrefsRepo,
                         appUpdateManager = updateManager
                     )
                 }
                 mainViewModel = viewModel
 
-                // Automatic Update Check on app start & onResume
+                // Automatic Update Check on app start & onResume; flush listening telemetry on backgrounding
                 val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
                 androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
                     val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                         if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                             updateManager.checkForUpdates(force = false)
+                            realtimeService.onForegroundResumed()
+                        } else if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                            viewModel.onAppBackgrounded()
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
@@ -279,6 +295,9 @@ fun FlinsAuthGate(authViewModel: AuthViewModel, mainViewModel: MainViewModel) {
             else -> ""
         }
         mainViewModel.setCurrentUserId(currentUserId)
+        if (authState is AuthState.SignedIn) {
+            mainViewModel.retryDeferredInviteIfAny()
+        }
     }
 
     if (!isSplashCompleted) {
@@ -330,6 +349,9 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
     val userProfile by viewModel.userProfile.collectAsState()
     val playbackState by viewModel.playbackState.collectAsState()
     val likedTrackIds by viewModel.likedTrackIds.collectAsState()
+    val likedTracks by viewModel.likedTracks.collectAsState()
+    val preferredLibraryTab by viewModel.preferredLibraryTab.collectAsState()
+    val librarySyncError by viewModel.librarySyncError.collectAsState()
     val allTracks by viewModel.allTracks.collectAsState()
     val playlists by viewModel.playlists.collectAsState()
     val recentlyPlayed by viewModel.recentlyPlayed.collectAsState()
@@ -345,6 +367,7 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
     val isEditingNameVisible by viewModel.isEditingNameSheetVisible.collectAsState()
     val isQueueVisible by viewModel.isQueueSheetVisible.collectAsState()
     val activeTrackOptions by viewModel.activeTrackOptions.collectAsState()
+    val activeSongDetails by viewModel.activeSongDetails.collectAsState()
     val addToPlaylistTrack by viewModel.addToPlaylistTrack.collectAsState()
     val undoRemovalState by viewModel.undoRemovalState.collectAsState()
     val userMessage by viewModel.userMessage.collectAsState()
@@ -352,8 +375,30 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
     val isCreateRoomVisible by viewModel.isCreateRoomSheetVisible.collectAsState()
     val isJoinRoomVisible by viewModel.isJoinRoomSheetVisible.collectAsState()
     val joinErrorMessage by viewModel.joinErrorMessage.collectAsState()
+    val isValidatingRoomCode by viewModel.isValidatingRoomCode.collectAsState()
     val isSettingsOpen by viewModel.isSettingsOpen.collectAsState()
+    val isEqualizerOpen by viewModel.isEqualizerOpen.collectAsState()
+    val isOnboardingWelcomeVisible by viewModel.isOnboardingWelcomeVisible.collectAsState()
+    val isOnboardingTourVisible by viewModel.isOnboardingTourVisible.collectAsState()
+    val onboardingChapterIndex by viewModel.onboardingChapterIndex.collectAsState()
+    val isFeatureGuideOpen by viewModel.isFeatureGuideOpen.collectAsState()
+    val onboardingPersistence by viewModel.onboardingPersistenceState.collectAsState()
+
+    LaunchedEffect(Unit) {
+        viewModel.evaluateOnboardingOnFirstEnter()
+    }
+    val isBrowseOpen by viewModel.isBrowseOpen.collectAsState()
+    val isAnalyticsOpen by viewModel.isAnalyticsOpen.collectAsState()
+    val isRecapHubOpen by viewModel.isRecapHubOpen.collectAsState()
+    val isMonthlyRecapOpen by viewModel.isMonthlyRecapOpen.collectAsState()
+    val isWrappedOpen by viewModel.isWrappedOpen.collectAsState()
+    val isReplayMixOpen by viewModel.isReplayMixOpen.collectAsState()
     val isAdminDashboardOpen by viewModel.isAdminDashboardOpen.collectAsState()
+
+    var showSleepTimerSheet by remember { mutableStateOf(false) }
+    var showSpeedSheet by remember { mutableStateOf(false) }
+    var showOutputSheet by remember { mutableStateOf(false) }
+    var showSaveQueuePlaylistDialog by remember { mutableStateOf(false) }
     val isImportPlaylistOpen by viewModel.isImportPlaylistOpen.collectAsState()
     val homeTracks by viewModel.homeTracks.collectAsState()
     val homeArtists by viewModel.homeArtists.collectAsState()
@@ -376,6 +421,30 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
         }
     }
 
+    val density = LocalDensity.current
+    var floatingOverlayHeightPx by remember { mutableIntStateOf(0) }
+    val showFloatingTogetherBanner = activeRoom != null &&
+        currentTab != MainTab.TOGETHER &&
+        !isFullPlayerVisible &&
+        !isSettingsOpen &&
+        !isEqualizerOpen &&
+        !isAdminDashboardOpen
+    val showFloatingMiniPlayer = playbackState.currentTrack != null &&
+        !isFullPlayerVisible &&
+        !isSettingsOpen &&
+        !isEqualizerOpen &&
+        !isAdminDashboardOpen
+    val baselineBottomPadding = when {
+        showFloatingTogetherBanner && showFloatingMiniPlayer -> 228.dp
+        showFloatingTogetherBanner || showFloatingMiniPlayer -> 156.dp
+        else -> 96.dp
+    }
+    val dynamicBottomContentPadding = if (floatingOverlayHeightPx > 0) {
+        (with(density) { floatingOverlayHeightPx.toDp() } + 16.dp).coerceAtLeast(baselineBottomPadding)
+    } else {
+        baselineBottomPadding
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -393,16 +462,134 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
             )
         }
 
-        val isAnyBackHandled = isFullPlayerVisible || isAdminDashboardOpen || isSettingsOpen || isImportPlaylistOpen || currentSubScreen != null
+        val isAnyBackHandled = isFullPlayerVisible || isAdminDashboardOpen || isEqualizerOpen || isSettingsOpen || isImportPlaylistOpen || currentSubScreen != null
         BackHandler(enabled = isAnyBackHandled) {
             viewModel.navigateBack()
         }
 
-        // Sub-screen Navigation Layer (Admin Dashboard, Settings, Artist, Album, Playlist Detail)
+        // Sub-screen Navigation Layer (Admin Dashboard, Equalizer, Settings, Artist, Album, Playlist Detail)
         when {
+            isEqualizerOpen -> {
+                com.example.ui.screens.settings.EqualizerScreen(
+                    onOpenSystemEqualizer = { viewModel.openAudioEqualizer(context) },
+                    onBack = { viewModel.closeEqualizer() },
+                    showFirstTimeGuideTip = !onboardingPersistence.seenSettingTips.contains("equalizer_fx"),
+                    onDismissGuideTip = { viewModel.markSettingTipSeen("equalizer_fx") }
+                )
+            }
+            isWrappedOpen -> {
+                val wrappedReport by viewModel.wrappedReport.collectAsState()
+                com.example.ui.screens.analytics.WrappedScreen(
+                    report = wrappedReport,
+                    onShareCard = { viewModel.shareWrappedCard(context) },
+                    onClose = { viewModel.closeWrapped() },
+                    onTrackClick = { trackId -> viewModel.playStatTrack(trackId) },
+                    onTrackDetailsClick = { trackId -> viewModel.openSongDetails(trackId) },
+                    onArtistClick = { name, artistId ->
+                        viewModel.closeWrapped()
+                        viewModel.closeAnalytics()
+                        viewModel.navigateToArtistByName(name, artistId)
+                    },
+                    onAlbumClick = { title, artist, albumId ->
+                        viewModel.closeWrapped()
+                        viewModel.closeAnalytics()
+                        viewModel.navigateToAlbumByTitle(title, artist, albumId)
+                    },
+                    onOpenAnalytics = {
+                        viewModel.closeWrapped()
+                        viewModel.openAnalytics()
+                    },
+                    onShareSlide = { slideIdx -> viewModel.shareWrappedCard(context, slideIdx) },
+                    onShareSlideCard = { slideIdx, kind -> viewModel.shareWrappedCard(context, slideIdx, kind) }
+                )
+            }
+            isMonthlyRecapOpen -> {
+                val recap by viewModel.monthlyRecapReport.collectAsState()
+                com.example.ui.screens.analytics.MonthlyRecapScreen(
+                    recap = recap,
+                    onPreviousMonth = { viewModel.stepRecapMonth(-1) },
+                    onNextMonth = { viewModel.stepRecapMonth(1) },
+                    onPlayAll = { viewModel.playRecapPlaylist(shuffle = false) },
+                    onShuffleAll = { viewModel.playRecapPlaylist(shuffle = true) },
+                    onSaveAsPlaylist = { viewModel.saveRecapAsPlaylist() },
+                    onBack = { viewModel.closeMonthlyRecap() },
+                    onTrackClick = { trackId -> viewModel.playStatTrack(trackId) },
+                    onArtistClick = { name, artistId ->
+                        viewModel.closeMonthlyRecap()
+                        viewModel.closeAnalytics()
+                        viewModel.navigateToArtistByName(name, artistId)
+                    },
+                    onAlbumClick = { title, artist, albumId ->
+                        viewModel.closeMonthlyRecap()
+                        viewModel.closeAnalytics()
+                        viewModel.navigateToAlbumByTitle(title, artist, albumId)
+                    },
+                    onShareRecap = { viewModel.shareMonthlyRecapCard(context) }
+                )
+            }
+            isAnalyticsOpen -> {
+                val analyticsReport by viewModel.analyticsReport.collectAsState()
+                val analyticsRange by viewModel.analyticsRange.collectAsState()
+                com.example.ui.screens.analytics.AnalyticsScreen(
+                    report = analyticsReport,
+                    selectedRange = analyticsRange,
+                    onRangeChange = { viewModel.setAnalyticsRange(it) },
+                    onOpenMonthlyRecap = { viewModel.openMonthlyRecap() },
+                    onOpenWrapped = { viewModel.openWrapped() },
+                    onShareReceipt = { viewModel.shareListeningReceipt(context) },
+                    onClearOlderThanDays = { viewModel.clearAnalyticsOlderThanDays(it) },
+                    onClearAllHistory = { viewModel.clearAllAnalytics() },
+                    onBack = { viewModel.closeAnalytics() }
+                )
+            }
+            isRecapHubOpen -> {
+                val recapHubSummary by viewModel.recapHubSummary.collectAsState()
+                val monthlyReport by viewModel.monthlyRecapReport.collectAsState()
+                val wrappedReport by viewModel.wrappedReport.collectAsState()
+                com.example.ui.screens.analytics.RecapHubScreen(
+                    summary = recapHubSummary,
+                    monthlyRecap = monthlyReport,
+                    wrappedReport = wrappedReport,
+                    onOpenMonthlyRecap = { yr, mo -> viewModel.openMonthlyRecapFor(yr, mo) },
+                    onOpenWrapped = { yr -> viewModel.openWrappedFor(yr) },
+                    onOpenAnalytics = { viewModel.openAnalytics() },
+                    onOpenReplayMix = { viewModel.openReplayMix() },
+                    onTrackClick = { trackId -> viewModel.openSongDetails(trackId) },
+                    onArtistClick = { name, artistId ->
+                        viewModel.closeRecapHub()
+                        viewModel.navigateToArtistByName(name, artistId)
+                    },
+                    onAlbumClick = { title, artist, albumId ->
+                        viewModel.closeRecapHub()
+                        viewModel.navigateToAlbumByTitle(title, artist, albumId)
+                    },
+                    onBack = { viewModel.closeRecapHub() },
+                    bottomContentPadding = dynamicBottomContentPadding
+                )
+            }
+            isReplayMixOpen -> {
+                val mix by viewModel.replayMixResult.collectAsState()
+                val variant by viewModel.selectedReplayVariant.collectAsState()
+                val refreshingMix by viewModel.isRefreshingReplayMix.collectAsState()
+                com.example.ui.screens.mix.ReplayMixScreen(
+                    mix = mix,
+                    selectedVariant = variant,
+                    isRefreshing = refreshingMix,
+                    currentPlayingTrack = playbackState.currentTrack,
+                    likedTrackIds = likedTrackIds,
+                    onSelectVariant = { viewModel.selectReplayVariant(it) },
+                    onRefresh = { viewModel.refreshReplayMix() },
+                    onPlayAll = { viewModel.playReplayMix(shuffle = false) },
+                    onShuffleAll = { viewModel.playReplayMix(shuffle = true) },
+                    onAddMixToQueue = { viewModel.addReplayMixToQueue() },
+                    onTrackClick = { tr, q -> viewModel.playTrack(tr, q) },
+                    onLikeToggle = { viewModel.toggleLike(it) },
+                    onTrackOptionsClick = { viewModel.openTrackOptions(it) },
+                    onBack = { viewModel.closeReplayMix() }
+                )
+            }
             isAdminDashboardOpen -> {
-                val userEmail = activeYtAccount?.email?.takeIf { it.isNotBlank() } ?: activeYtAccount?.name
-                val isAdmin = com.example.viewmodel.AdminDashboardViewModel.isUserAdmin(userEmail)
+                val isAdmin = com.example.viewmodel.AdminDashboardViewModel.isAccountAdmin(activeYtAccount)
 
                 if (!isAdmin) {
                     // Block unauthorized navigation into the dashboard immediately
@@ -414,22 +601,25 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                     }
                     com.example.ui.screens.admin.AdminDashboardScreen(
                         viewModel = adminViewModel,
-                        onBack = { viewModel.closeAdminDashboard() }
+                        onBack = { viewModel.closeAdminDashboard() },
+                        showFirstTimeGuideTip = !onboardingPersistence.seenSettingTips.contains("administration"),
+                        onDismissGuideTip = { viewModel.markSettingTipSeen("administration") }
                     )
                 }
             }
             isSettingsOpen -> {
-                val userEmail = activeYtAccount?.email?.takeIf { it.isNotBlank() } ?: activeYtAccount?.name
-                val isAdmin = com.example.viewmodel.AdminDashboardViewModel.isUserAdmin(userEmail)
+                val verifiedIdentifier = activeYtAccount?.email?.takeIf { it.isNotBlank() }
+                    ?: activeYtAccount?.id?.takeIf { it.isNotBlank() }
+                val isAdmin = com.example.viewmodel.AdminDashboardViewModel.isAccountAdmin(activeYtAccount)
                 SettingsScreen(
                     userProfile = userProfile,
-                    userEmail = userEmail,
+                    userEmail = verifiedIdentifier,
                     isAdmin = isAdmin,
                     onBack = { viewModel.closeSettings() },
                     onEditNameClick = { viewModel.openEditNameSheet() },
                     onVisualQualityChange = { viewModel.updateVisualQuality(it) },
                     onThemeModeChange = { viewModel.updateThemeMode(it) },
-                    onClearCacheClick = { viewModel.clearAppCache() },
+                    onClearCacheClick = { viewModel.clearAppCache(context) },
                     onSignOutClick = {
                         viewModel.closeSettings()
                         viewModel.stopAndClearPlayback()
@@ -460,11 +650,15 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                         viewModel.setSponsorBlockEnabled(enabled)
                     },
                     onOpenEqualizer = {
-                        viewModel.openAudioEqualizer(context)
+                        viewModel.openEqualizer()
                     },
                     onCheckForUpdates = {
                         viewModel.checkForUpdates(force = true)
-                    }
+                    },
+                    seenSettingTips = onboardingPersistence.seenSettingTips,
+                    onDismissSettingTip = { key -> viewModel.markSettingTipSeen(key) },
+                    onOpenFeatureGuide = { viewModel.openFeatureGuide() },
+                    onReplayOnboarding = { viewModel.replayOnboarding(includeWelcome = true) }
                 )
             }
             isImportPlaylistOpen || currentSubScreen is com.example.viewmodel.SubScreenDestination.ImportPlaylistScreen -> {
@@ -473,12 +667,6 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                 }
                 val currentUserId = (authViewModel.authState.value as? com.example.viewmodel.AuthState.SignedIn)
                     ?.account?.id?.takeIf { it.isNotBlank() }?.let { "yt_$it" } ?: ""
-                val navBarBottomInset = WindowInsets.navigationBars
-                    .asPaddingValues()
-                    .calculateBottomPadding()
-                val hasMiniPlayer = playbackState.currentTrack != null && !isFullPlayerVisible && !isSettingsOpen && !isAdminDashboardOpen
-                val bottomStackHeight = 76.dp + navBarBottomInset + (if (hasMiniPlayer) 72.dp else 0.dp)
-
                 com.example.ui.screens.importer.ImportPlaylistScreen(
                     viewModel = importViewModel,
                     userId = currentUserId,
@@ -494,12 +682,17 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                             viewModel.navigateToPlaylist(pl)
                         }
                     },
-                    bottomBarHeight = bottomStackHeight
+                    bottomBarHeight = dynamicBottomContentPadding
                 )
             }
             currentSubScreen != null -> {
                 when (val sub = currentSubScreen) {
                     is com.example.viewmodel.SubScreenDestination.ArtistScreen -> {
+                        val libArtists by viewModel.libraryArtists.collectAsState()
+                        val isLoadingArtist by viewModel.isLoadingArtist.collectAsState()
+                        val isFollowingArtist = libArtists.any {
+                            it.id == sub.artist.id || it.name.equals(sub.artist.name, ignoreCase = true)
+                        }
                         ArtistScreen(
                             artist = sub.artist,
                             allTracks = viewModel.getAllTracks(),
@@ -512,10 +705,19 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                             onTrackOptionsClick = { track -> viewModel.openTrackOptions(track) },
                             onAlbumClick = { album -> viewModel.navigateToAlbum(album) },
                             onRelatedArtistClick = { artist -> viewModel.navigateToArtist(artist) },
-                            onBack = { viewModel.navigateBack() }
+                            onBack = { viewModel.navigateBack() },
+                            isLoading = isLoadingArtist,
+                            isFollowing = isFollowingArtist,
+                            onFollowToggle = { viewModel.toggleFollowArtist(sub.artist) },
+                            onAddToQueue = { track -> viewModel.addToQueue(track) },
+                            onPlaylistClick = { playlist -> viewModel.navigateToPlaylist(playlist) }
                         )
                     }
                     is com.example.viewmodel.SubScreenDestination.AlbumScreen -> {
+                        val libAlbums by viewModel.libraryAlbums.collectAsState()
+                        val isAlbumSaved = libAlbums.any {
+                            it.id == sub.album.id || it.title.equals(sub.album.title, ignoreCase = true)
+                        }
                         AlbumScreen(
                             album = sub.album,
                             allTracks = allTracks,
@@ -524,12 +726,35 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                             onTrackClick = { track, queue -> viewModel.playTrack(track, queue) },
                             onLikeToggle = { trackId -> viewModel.toggleLike(trackId) },
                             onTrackOptionsClick = { track -> viewModel.openTrackOptions(track) },
-                            onArtistClick = { artistName -> viewModel.navigateToArtistByName(artistName) },
-                            onBack = { viewModel.navigateBack() }
+                            onArtistClick = { artistName -> viewModel.navigateToArtistByName(artistName, sub.album.artistId) },
+                            onBack = { viewModel.navigateBack() },
+                            isSaved = isAlbumSaved,
+                            onSaveToggle = { viewModel.toggleSaveAlbum(sub.album) },
+                            onAddAlbumToQueue = { albumTracks -> viewModel.addListToQueue(albumTracks, "album tracks") }
                         )
                     }
                     is com.example.viewmodel.SubScreenDestination.PlaylistScreen -> {
-                        val playlist = playlists.find { it.id == sub.playlistId }
+                        val isLikedSongsVirtual = sub.playlistId == "liked_songs_virtual"
+                        val canonSubId = viewModel.repository.canonicalPlaylistId(sub.playlistId)
+                        val playlist = if (isLikedSongsVirtual) {
+                            com.example.model.Playlist(
+                                id = "liked_songs_virtual",
+                                name = "Liked Songs",
+                                description = if (activeYtAccount != null) "Your liked songs • YouTube Music" else "Your saved liked songs",
+                                artwork = likedTracks.firstOrNull()?.displayArtwork.orEmpty(),
+                                trackIds = likedTracks.map { it.id },
+                                trackCount = likedTracks.size,
+                                sourceType = com.example.model.PlaylistSourceType.LIKED_SONGS,
+                                isEditable = true,
+                                isSavedInLibrary = true
+                            )
+                        } else {
+                            selectedPlaylist?.takeIf {
+                                viewModel.repository.canonicalPlaylistId(it.id) == canonSubId
+                            } ?: playlists.find {
+                                viewModel.repository.canonicalPlaylistId(it.id) == canonSubId
+                            }
+                        }
                         if (playlist != null) {
                             PlaylistDetailScreen(
                                 playlist = playlist,
@@ -539,20 +764,44 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                                 onTrackClick = { track, queue -> viewModel.playTrack(track, queue) },
                                 onLikeToggle = { trackId -> viewModel.toggleLike(trackId) },
                                 onTrackOptionsClick = { track -> viewModel.openTrackOptions(track) },
-                                onDeletePlaylist = { id -> viewModel.deletePlaylist(id) },
-                                onUpdatePlaylist = { id, name, desc, art -> viewModel.updatePlaylist(id, name, desc, art) },
-                                onRemoveTrack = { track -> viewModel.removeTrackFromPlaylist(playlist.id, track) },
-                                onRemoveMultipleTracks = { trackIds -> viewModel.removeMultipleTracksFromPlaylist(playlist.id, trackIds) },
-                                onReorderTracks = { trackIds -> viewModel.reorderPlaylistTracks(playlist.id, trackIds) },
+                                onDeletePlaylist = { id ->
+                                    if (!isLikedSongsVirtual) viewModel.deletePlaylist(id)
+                                },
+                                onUpdatePlaylist = { id, name, desc, art ->
+                                    if (!isLikedSongsVirtual) viewModel.updatePlaylist(id, name, desc, art)
+                                },
+                                onRemoveTrack = { track ->
+                                    if (isLikedSongsVirtual) viewModel.toggleLike(track.id)
+                                    else viewModel.removeTrackFromPlaylist(playlist.id, track)
+                                },
+                                onRemoveTrackAt = { track, index ->
+                                    if (isLikedSongsVirtual) viewModel.toggleLike(track.id)
+                                    else viewModel.removeTrackFromPlaylist(playlist.id, track, index)
+                                },
+                                onRemoveMultipleTracks = { trackIds ->
+                                    if (isLikedSongsVirtual) trackIds.forEach { viewModel.toggleLike(it) }
+                                    else viewModel.removeMultipleTracksFromPlaylist(playlist.id, trackIds)
+                                },
+                                onReorderTracks = { trackIds ->
+                                    if (!isLikedSongsVirtual) viewModel.reorderPlaylistTracks(playlist.id, trackIds)
+                                },
                                 onPlayNext = { track -> viewModel.playNext(track) },
                                 onAddToQueue = { track -> viewModel.addToQueue(track) },
+                                onAddPlaylistToQueue = { plTracks -> viewModel.addListToQueue(plTracks, "playlist tracks") },
                                 onAddTrackToPlaylist = { plId, track -> viewModel.addTrackToPlaylist(plId, track) },
+                                onAddToLibrary = { pl -> viewModel.addPlaylistToLibrary(pl) },
+                                onRemoveFromLibrary = { id -> viewModel.removePlaylistFromLibrary(id) },
                                 undoRemovalState = undoRemovalState,
                                 onUndoRemove = { viewModel.undoRemoveTrack() },
                                 onDismissUndo = { viewModel.dismissUndo() },
-                                onRefresh = { viewModel.refreshPlaylist(playlist.id) },
+                                onRefresh = {
+                                    if (isLikedSongsVirtual) viewModel.syncYouTubeMusicLibrary()
+                                    else viewModel.refreshPlaylist(playlist.id)
+                                },
                                 onArtistClick = { artist -> viewModel.navigateToArtist(artist) },
                                 onAlbumClick = { album -> viewModel.navigateToAlbum(album) },
+                                onSearchTracks = { q -> viewModel.searchTracksForPicker(q) },
+                                onSyncToYouTube = { viewModel.syncLocalPlaylistToYouTube(playlist.id) },
                                 onBack = { viewModel.navigateBack() }
                             )
                         } else {
@@ -564,6 +813,32 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                     is com.example.viewmodel.SubScreenDestination.ImportPlaylistScreen -> {}
                     null -> {}
                 }
+            }
+            isBrowseOpen -> {
+                val charts by viewModel.browseCharts.collectAsState()
+                val moodSections by viewModel.browseMoodSections.collectAsState()
+                val selectedBrowseCat by viewModel.selectedBrowseCategory.collectAsState()
+                val categoryShelves by viewModel.browseCategoryShelves.collectAsState()
+                val isBrowseLoading by viewModel.isLoadingBrowse.collectAsState()
+                com.example.ui.screens.browse.BrowseScreen(
+                    charts = charts,
+                    moodSections = moodSections,
+                    selectedCategory = selectedBrowseCat,
+                    categoryShelves = categoryShelves,
+                    isLoading = isBrowseLoading,
+                    currentPlayingTrack = playbackState.currentTrack,
+                    likedTrackIds = likedTrackIds,
+                    onTrackClick = { track, q -> viewModel.playTrack(track, q) },
+                    onLikeToggle = { viewModel.toggleLike(it) },
+                    onTrackOptionsClick = { viewModel.openTrackOptions(it) },
+                    onAlbumClick = { album -> viewModel.navigateToAlbum(album) },
+                    onArtistClick = { artist -> viewModel.navigateToArtist(artist) },
+                    onPlaylistClick = { pl -> viewModel.navigateToPlaylist(pl) },
+                    onSelectCategory = { cat -> viewModel.openBrowseCategory(cat) },
+                    onClearCategory = { viewModel.clearBrowseCategory() },
+                    onRefresh = { viewModel.loadBrowseHome(force = true) },
+                    onBack = { viewModel.closeBrowse() }
+                )
             }
             else -> {
                 // Primary Tab Content
@@ -596,7 +871,10 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                             },
                             onOpenSettingsClick = { viewModel.openSettings() },
                             onNavigateToLibrary = { viewModel.selectTab(MainTab.LIBRARY) },
-                            greetingText = greetingText
+                            onOpenLikedSongs = { viewModel.openLikedSongs() },
+                            onOpenBrowse = { viewModel.openBrowse() },
+                            greetingText = greetingText,
+                            bottomContentPadding = dynamicBottomContentPadding
                         )
                     }
                     MainTab.SEARCH -> {
@@ -607,13 +885,17 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                         val searchError by viewModel.searchErrorMessage.collectAsState()
                         val isSearching by viewModel.isSearching.collectAsState()
                         val isLoadingMoreSearch by viewModel.isLoadingMoreSearch.collectAsState()
+                        val recentSearchItems by viewModel.recentSearchItems.collectAsState()
                         SearchScreen(
                             query = searchQuery,
                             onQueryChange = { viewModel.onSearchQueryChanged(it) },
                             selectedFilter = searchFilter,
                             onFilterChange = { viewModel.setSearchFilter(it) },
                             recentSearches = recentSearches,
+                            recentSearchItems = recentSearchItems,
                             onSelectRecentSearch = { viewModel.onSearchQueryChanged(it) },
+                            onSelectRecentSearchItem = { viewModel.selectRecentSearchItem(it) },
+                            onSearchSubmit = { submitted -> viewModel.addRecentSearch(submitted, searchFilter) },
                             onRemoveRecentSearch = { viewModel.removeRecentSearch(it) },
                             onClearRecentSearches = { viewModel.clearRecentSearches() },
                             allTracks = allTracks,
@@ -629,8 +911,11 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                             hasMoreResults = !unifiedResult.continuationToken.isNullOrBlank(),
                             isLoadingMore = isLoadingMoreSearch,
                             onLoadMore = { viewModel.loadMoreSearchResults() },
+                            directMatchLabel = unifiedResult.directMatchLabel,
+                            onOpenBrowse = { viewModel.openBrowse() },
+                            bottomContentPadding = dynamicBottomContentPadding,
                             onPlaylistClick = { playlist ->
-                                viewModel.addRecentSearch(playlist.name)
+                                viewModel.addRecentSearch(playlist.name, "Playlists")
                                 viewModel.navigateToPlaylist(playlist)
                             },
                             selectedSort = searchSort.label,
@@ -639,17 +924,17 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                             errorMessage = searchError,
                             onRetry = { viewModel.retrySearch() },
                             onTrackClick = { track, queue ->
-                                viewModel.addRecentSearch(track.title)
+                                viewModel.addRecentSearch(track.title, "Songs")
                                 viewModel.playTrack(track, queue)
                             },
                             onLikeToggle = { trackId -> viewModel.toggleLike(trackId) },
                             onTrackOptionsClick = { track -> viewModel.openTrackOptions(track) },
                             onArtistClick = { artist ->
-                                viewModel.addRecentSearch(artist.name)
+                                viewModel.addRecentSearch(artist.name, "Artists")
                                 viewModel.navigateToArtist(artist)
                             },
                             onAlbumClick = { album ->
-                                viewModel.addRecentSearch(album.title)
+                                viewModel.addRecentSearch(album.title, "Albums")
                                 viewModel.navigateToAlbum(album)
                             }
                         )
@@ -657,6 +942,12 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                     MainTab.LIBRARY -> {
                         LibraryScreen(
                             likedTrackIds = likedTrackIds,
+                            likedTracksOrdered = likedTracks,
+                            preferredCategory = preferredLibraryTab,
+                            isSyncingLibrary = isSyncingYtLibrary,
+                            syncErrorMessage = librarySyncError,
+                            isYtAuthenticated = activeYtAccount != null,
+                            onRefreshLibrarySync = { viewModel.syncYouTubeMusicLibrary() },
                             allTracks = allTracks,
                             playlists = playlists,
                             albums = if (libraryAlbums.isNotEmpty()) libraryAlbums else homeAlbums,
@@ -676,7 +967,11 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                                 viewModel.stopAndClearPlayback()
                                 authViewModel.signOut()
                             },
-                            onOpenSettingsClick = { viewModel.openSettings() }
+                            onOpenSettingsClick = { viewModel.openSettings() },
+                            onOpenSearchClick = { viewModel.selectTab(com.example.viewmodel.MainTab.SEARCH) },
+                            onOpenLikedSongs = { viewModel.openLikedSongsPlaylist() },
+                            onOpenRecapHub = { viewModel.openRecapHub() },
+                            bottomContentPadding = dynamicBottomContentPadding
                         )
                     }
                     MainTab.TOGETHER -> {
@@ -692,6 +987,10 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                             durationMs = playbackState.durationMs,
                             isHost = viewModel.isRoomHost(),
                             availableTracks = allTracks,
+                            joinErrorMessage = joinErrorMessage,
+                            isValidatingRoomCode = isValidatingRoomCode,
+                            onLookupRoomCode = { viewModel.lookupRoomByCode(it) },
+                            onClearJoinError = { viewModel.clearJoinError() },
                             onCreateRoomClick = { viewModel.openCreateRoomSheet() },
                             onJoinRoomClick = { viewModel.openJoinRoomSheet() },
                             onRefreshPublicRooms = { viewModel.refreshPublicRooms() },
@@ -716,31 +1015,40 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                             onSubmitSongRequest = { viewModel.submitSongRequest(it) },
                             onReviewSongRequest = { id, approved -> viewModel.reviewSongRequest(id, approved) },
                             onSetPlaybackModes = { mode, shuffle -> viewModel.setRoomPlaybackModes(mode, shuffle) },
-                            onImportPlaylistClick = { viewModel.openImportPlaylistScreen() }
+                            onImportPlaylistClick = { viewModel.openImportPlaylistScreen() },
+                            onSearchTracks = { query -> viewModel.searchTracksForPicker(query) },
+                            bottomContentPadding = dynamicBottomContentPadding
                         )
                     }
                 }
             }
         }
 
-        // Floating Bottom Stack: MiniPlayer + GlassTabBar
+        // Floating Bottom Stack: TogetherMiniSessionBar + MiniPlayer + GlassTabBar
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .onSizeChanged { size -> floatingOverlayHeightPx = size.height },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Persistent Together Mini Session Bar (when in active room but on another tab)
-            if (activeRoom != null && currentTab != MainTab.TOGETHER && !isFullPlayerVisible && !isSettingsOpen && !isAdminDashboardOpen) {
-                TogetherMiniSessionBar(
-                    room = activeRoom!!,
-                    onReturnToRoom = { viewModel.selectTab(MainTab.TOGETHER) },
-                    onLeaveRoom = { viewModel.leaveRoom() }
-                )
+            AnimatedVisibility(
+                visible = showFloatingTogetherBanner && activeRoom != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                activeRoom?.let { room ->
+                    TogetherMiniSessionBar(
+                        room = room,
+                        onReturnToRoom = { viewModel.selectTab(MainTab.TOGETHER) },
+                        onLeaveRoom = { viewModel.leaveRoom() }
+                    )
+                }
             }
 
             // Floating MiniPlayer (Section 20)
-            if (playbackState.currentTrack != null && !isFullPlayerVisible && !isSettingsOpen && !isAdminDashboardOpen) {
+            if (showFloatingMiniPlayer) {
                 MiniPlayer(
                     currentTrack = playbackState.currentTrack!!,
                     isPlaying = playbackState.isPlaying,
@@ -755,7 +1063,7 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
             }
 
             // Glass Tab Bar (Section 12)
-            if (!isFullPlayerVisible && !isSettingsOpen && !isAdminDashboardOpen) {
+            if (!isFullPlayerVisible && !isSettingsOpen && !isEqualizerOpen && !isAdminDashboardOpen) {
                 GlassTabBar(
                     selectedTab = currentTab,
                     onTabSelected = { viewModel.selectTab(it) }
@@ -799,7 +1107,15 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                     onOpenTrackOptions = { viewModel.openTrackOptions(track) },
                     onClose = { viewModel.closeFullPlayer() },
                     onArtistClick = { artistName -> viewModel.navigateToArtistByName(artistName) },
-                    albumArtworkProvider = { albumId -> viewModel.getAlbumArtwork(albumId) }
+                    albumArtworkProvider = { albumId -> viewModel.getAlbumArtwork(albumId) },
+                    playbackSpeed = playbackState.playbackSpeed,
+                    sleepTimerRemainingSeconds = playbackState.sleepTimerRemainingSeconds,
+                    isSleepTimerEndOfSong = playbackState.sleepTimerEndOfSong,
+                    onOpenEqualizer = { viewModel.openEqualizer() },
+                    onOpenSleepTimer = { showSleepTimerSheet = true },
+                    onOpenPlaybackSpeed = { showSpeedSheet = true },
+                    onOpenAudioOutput = { showOutputSheet = true },
+                    onUpdateLyrics = { tid, lines -> viewModel.updateActiveTrackLyrics(tid, lines) }
                 )
             }
         }
@@ -827,6 +1143,9 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                 currentTrackIndex = playbackState.currentTrackIndex,
                 queue = playbackState.queue,
                 isPlaying = playbackState.isPlaying,
+                isShuffle = playbackState.isShuffle,
+                onToggleShuffle = { viewModel.toggleShuffle() },
+                onSaveQueueAsPlaylist = { showSaveQueuePlaylistDialog = true },
                 onSelectTrack = { track ->
                     viewModel.playTrack(track, playbackState.queue)
                     viewModel.closeQueueSheet()
@@ -842,6 +1161,60 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
             )
         }
 
+        if (showSleepTimerSheet) {
+            com.example.ui.components.SleepTimerBottomSheet(
+                remainingSeconds = playbackState.sleepTimerRemainingSeconds,
+                isEndOfSong = playbackState.sleepTimerEndOfSong,
+                onSelectMinutes = { mins -> viewModel.setSleepTimer(mins) },
+                onSelectEndOfSong = { viewModel.setSleepTimerEndOfSong() },
+                onCancelTimer = { viewModel.cancelSleepTimer() },
+                onDismiss = { showSleepTimerSheet = false }
+            )
+        }
+
+        if (showSpeedSheet) {
+            com.example.ui.components.PlaybackSpeedBottomSheet(
+                currentSpeed = playbackState.playbackSpeed,
+                onSpeedChange = { speed -> viewModel.setPlaybackSpeed(speed) },
+                onDismiss = { showSpeedSheet = false }
+            )
+        }
+
+        if (showOutputSheet) {
+            val fxMgr = remember { com.example.service.audio.AudioEffectsManager.getInstance(context) }
+            val devices by fxMgr.outputDevices.collectAsState()
+            val volFrac by fxMgr.musicVolumeFraction.collectAsState()
+            val routeStatus by fxMgr.routeStatusMessage.collectAsState()
+            LaunchedEffect(showOutputSheet) {
+                viewModel.refreshAudioOutputDevices(context)
+            }
+            com.example.ui.components.AudioOutputBottomSheet(
+                devices = devices,
+                volumeFraction = volFrac,
+                onVolumeChange = { fxMgr.setMusicStreamVolumeFraction(it) },
+                onOpenEqualizer = { viewModel.openEqualizer() },
+                onDismiss = { showOutputSheet = false },
+                onSelectDevice = { dev -> viewModel.selectAudioOutputDevice(context, dev) },
+                routeStatusMessage = routeStatus,
+                onOpenSystemOutputPicker = { viewModel.openSystemMediaOutputPicker(context) }
+            )
+        }
+
+        if (showSaveQueuePlaylistDialog) {
+            com.example.ui.components.SaveQueueAsPlaylistDialog(
+                trackCount = playbackState.queue.size,
+                onConfirmSave = { name -> viewModel.saveQueueAsPlaylist(name) },
+                onDismiss = { showSaveQueuePlaylistDialog = false }
+            )
+        }
+
+        if (activeSongDetails != null) {
+            com.example.ui.components.SongDetailsDialog(
+                track = activeSongDetails!!,
+                onDismiss = { viewModel.closeSongDetails() }
+            )
+        }
+
         // Track Options Bottom Sheet
         if (activeTrackOptions != null) {
             val track = activeTrackOptions!!
@@ -854,7 +1227,6 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                 onAddToPlaylist = {
                     viewModel.openAddToPlaylist(track)
                 },
-                onStartRadio = { viewModel.startRadio(track) },
                 onGoToArtist = {
                     val artist = viewModel.artists.find { it.id == track.artistId || it.name == track.artist }
                         ?: com.example.model.Artist(
@@ -883,7 +1255,7 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
             val track = addToPlaylistTrack!!
             AddToPlaylistBottomSheet(
                 track = track,
-                playlists = playlists,
+                playlists = playlists.filter { it.isEditable && it.sourceType != com.example.model.PlaylistSourceType.LIKED_SONGS },
                 onSelectPlaylist = { playlistId ->
                     viewModel.addTrackToPlaylist(playlistId, track)
                 },
@@ -923,14 +1295,100 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
             )
         }
 
-        // Join Room Bottom Sheet (Section 26 & 27)
+        // Join Room Bottom Sheet (Room Code Only)
         if (isJoinRoomVisible) {
             JoinRoomBottomSheet(
                 errorMessage = joinErrorMessage,
+                isValidating = isValidatingRoomCode,
                 onJoinRoom = { code ->
-                    viewModel.joinRoom(code)
+                    viewModel.lookupRoomByCode(code)
                 },
                 onDismiss = { viewModel.closeJoinRoomSheet() }
+            )
+        }
+
+        // Validated Room Preview Confirmation Dialog (after backend room code lookup)
+        val pendingInvite by viewModel.pendingRoomInvite.collectAsState()
+        pendingInvite?.let { invite ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { viewModel.dismissPendingRoomInvite() },
+                containerColor = Color(0xFF1A1A1A),
+                titleContentColor = Color(0xFFF5F5F5),
+                textContentColor = Color(0xFFD0D0D0),
+                title = {
+                    Text(
+                        text = invite.preview?.name ?: "Room ${invite.code}",
+                        style = FlinsTheme.typography.title
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Room Code: ${invite.code}",
+                            style = FlinsTheme.typography.label,
+                            color = Color(0xFFE0E0E0)
+                        )
+                        when {
+                            invite.isLoading -> {
+                                Text("Validating room code...", style = FlinsTheme.typography.bodyMedium)
+                            }
+                            !invite.errorMessage.isNullOrBlank() -> {
+                                Text(
+                                    text = invite.errorMessage,
+                                    style = FlinsTheme.typography.bodyMedium,
+                                    color = Color(0xFFE57373)
+                                )
+                            }
+                            invite.preview != null -> {
+                                val p = invite.preview
+                                if (p.hostName.isNotBlank()) {
+                                    Text(
+                                        text = "Host: ${p.hostName} • ${p.participantCount}/${p.maxParticipants} listeners",
+                                        style = FlinsTheme.typography.bodyMedium
+                                    )
+                                }
+                                if (!p.currentTrackTitle.isNullOrBlank()) {
+                                    Text(
+                                        text = "Playing: ${p.currentTrackTitle}${p.currentTrackArtist?.let { " — $it" } ?: ""}",
+                                        style = FlinsTheme.typography.metadata,
+                                        color = Color(0xFFBDBDBD)
+                                    )
+                                }
+                                if (!invite.replacingActiveRoomName.isNullOrBlank()) {
+                                    Text(
+                                        text = "Notice: Joining leaves your current room (${invite.replacingActiveRoomName}).",
+                                        style = FlinsTheme.typography.metadata,
+                                        color = Color(0xFFFFB74D)
+                                    )
+                                }
+                                Text(
+                                    text = "Joining syncs you with the host without interrupting their playback.",
+                                    style = FlinsTheme.typography.metadata,
+                                    color = Color(0xFF9E9E9E)
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    if (!invite.isLoading && invite.errorMessage.isNullOrBlank()) {
+                        androidx.compose.material3.TextButton(
+                            onClick = { viewModel.confirmPendingRoomInvite() }
+                        ) {
+                            Text("Join Room", color = Color(0xFFF5F5F5))
+                        }
+                    }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = { viewModel.dismissPendingRoomInvite() }
+                    ) {
+                        Text(
+                            text = if (invite.errorMessage.isNullOrBlank()) "Cancel" else "Close",
+                            color = Color(0xFFBDBDBD)
+                        )
+                    }
+                }
             )
         }
 
@@ -945,6 +1403,35 @@ fun MainAppContent(viewModel: MainViewModel, authViewModel: AuthViewModel) {
                     }
                 }
             }
+        }
+
+        // Settings Feature & Reference Guide Sheet
+        if (isFeatureGuideOpen) {
+            com.example.ui.components.FeatureGuideSheet(
+                chapters = viewModel.getOnboardingChapters(),
+                settingsTopics = viewModel.getSettingsGuideTopics(),
+                completedChapterIds = onboardingPersistence.completedChapters,
+                onStartChapter = { chapterIndex -> viewModel.startOnboardingChapter(chapterIndex) },
+                onReplayFullTour = { viewModel.replayOnboarding(includeWelcome = true) },
+                onDismiss = { viewModel.closeFeatureGuide() }
+            )
+        }
+
+        // First-Launch Welcome Animation & 8-Chapter Feature Tour (Non-blocking over playback)
+        if (isOnboardingWelcomeVisible) {
+            com.example.ui.components.OnboardingWelcomeOverlay(
+                onStartTour = { viewModel.startOnboardingTourFromWelcome() },
+                onSkip = { viewModel.skipOnboardingWelcome() }
+            )
+        } else if (isOnboardingTourVisible) {
+            com.example.ui.components.OnboardingTourOverlay(
+                chapters = viewModel.getOnboardingChapters(),
+                currentIndex = onboardingChapterIndex,
+                onPrevious = { viewModel.previousOnboardingChapter() },
+                onNext = { viewModel.nextOnboardingChapter() },
+                onSkip = { viewModel.skipOnboardingTour() },
+                onFinish = { viewModel.finishOnboardingTour() }
+            )
         }
 
         // Floating User Feedback Toast/Banner (Section 21)

@@ -10,6 +10,7 @@ package com.example.service.integrations
 object YouTubeStreamHeaders {
     const val USER_AGENT_ANDROID = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
     const val USER_AGENT_ANDROID_MUSIC = "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip"
+    const val USER_AGENT_ANDROID_VR = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
     const val USER_AGENT_IOS = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
     const val USER_AGENT_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     const val USER_AGENT_TV = "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15"
@@ -22,6 +23,7 @@ object YouTubeStreamHeaders {
         if (url.isNullOrBlank()) return USER_AGENT_WEB
         val lower = url.lowercase()
         return when {
+            lower.contains("c=android_vr") -> USER_AGENT_ANDROID_VR
             lower.contains("c=android_music") -> USER_AGENT_ANDROID_MUSIC
             lower.contains("c=android") -> USER_AGENT_ANDROID
             lower.contains("c=ios") -> USER_AGENT_IOS
